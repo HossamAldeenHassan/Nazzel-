@@ -15,8 +15,8 @@ android {
         applicationId = "com.hossamaldeenhassan.nazzel"
         minSdk = 24
         targetSdk = 37
-        versionCode = 2
-        versionName = if (withFfmpeg) "0.1.0" else "0.1.0-slim"
+        versionCode = 3
+        versionName = if (withFfmpeg) "0.1.1" else "0.1.1-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
     }
 
@@ -32,8 +32,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            // Trial builds are debug-signed and not yet device-proven.
+            // Keep R8/resource shrinking off until startup and downloads are
+            // verified on a real phone; the bundled native tools dominate
+            // APK size, so shrinking saves little here.
+            isMinifyEnabled = false
+            isShrinkResources = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

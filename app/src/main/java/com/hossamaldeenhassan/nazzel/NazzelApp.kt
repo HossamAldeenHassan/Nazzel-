@@ -5,10 +5,14 @@ import android.app.Application
 class NazzelApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        Prefs.init(this)
-        AppLog.init(this)
-        AppLog.add("APP", "start v" + BuildConfig.VERSION_NAME)
-        // Warm up the bundled yt-dlp so the first fetch is not slow. Failures are logged, not fatal.
-        Engine.warmUp(this)
+        // Keep process startup independent from the bundled yt-dlp/FFmpeg
+        // runtime. Engine initializes those native tools lazily on IO when
+        // the user first fetches, downloads, or updates them; a tool/native
+        // library failure must not prevent the UI from opening.
+        runCatching { Prefs.init(this) }
+        runCatching {
+            AppLog.init(this)
+            AppLog.add("APP", "start v" + BuildConfig.VERSION_NAME)
+        }
     }
 }

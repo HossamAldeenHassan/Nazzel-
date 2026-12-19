@@ -34,29 +34,32 @@ object Engine {
     @Volatile
     private var ready = false
 
-    fun warmUp(ctx: Context) {
-        Thread {
-            runCatching { YoutubeDL.getInstance().init(ctx.applicationContext) }
-                .onSuccess {
-                    ready = true
-                    AppLog.add("YTDLP", "init ok v" + (YoutubeDL.getInstance().version(ctx) ?: "?"))
-                }
-                .onFailure { AppLog.error("YTDLP", "init failed", it) }
-        }.start()
-    }
-
     private suspend fun ensureInit(ctx: Context) = withContext(Dispatchers.IO) {
         initLock.withLock {
             if (ready) return@withLock
             try {
-                YoutubeDL.getInstance().init(ctx.applicationContext)
+                val app = ctx.applicationContext
+                YoutubeDL.getInstance().init(app)
+                // The ffmpeg artifact is not usable merely by being bundled:
+                // upstream requires FFmpeg.init after YoutubeDL.init.
+                if (BuildConfig.HAS_FFMPEG) initFfmpeg(app)
                 ready = true
-                AppLog.add("YTDLP", "init ok v" + (YoutubeDL.getInstance().version(ctx) ?: "?"))
+                val version = runCatching { YoutubeDL.getInstance().version(app) }.getOrNull()
+                runCatching { AppLog.add("YTDLP", "init ok v" + (version ?: "?")) }
             } catch (t: Throwable) {
-                AppLog.error("YTDLP", "init failed", t)
+                ready = false
+                runCatching { AppLog.error("YTDLP", "init failed", t) }
                 throw NazzelError(R.string.err_tool_init, t.message ?: t.javaClass.simpleName)
             }
         }
+    }
+
+    private fun initFfmpeg(ctx: Context) {
+        // Reflection keeps the optional slim build compiling when the ffmpeg
+        // artifact is excluded with -PnoFfmpeg.
+        val type = Class.forName("com.yausername.ffmpeg.FFmpeg")
+        val instance = type.getMethod("getInstance").invoke(null)
+        type.getMethod("init", Context::class.java).invoke(instance, ctx)
     }
 
     private fun ffmpegPath(ctx: Context) = ctx.applicationInfo.nativeLibraryDir + "/libffmpeg.so"
