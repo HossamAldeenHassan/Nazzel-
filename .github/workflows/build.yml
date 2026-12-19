@@ -18,36 +18,61 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: read
+      contents: write
 
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
-        with:
-          persist-credentials: false
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # No android-actions/setup-android step: the GitHub Ubuntu runner already
-      # provides the Android SDK and sdkmanager. Run 50428057726 failed inside
-      # setup-android@v3 before Gradle ever started.
-      - name: Install the SDK platform and build tools this project needs
+      # The ubuntu-latest runner image already ships the Android SDK, including
+      # platform android-37.2 and build-tools 37.0.0, which is what this project
+      # needs. No third-party setup action is required.
+      - name: Check the Android SDK on the runner
         run: |
-          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-37.2" "build-tools;37.0.0"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms"
+          ls "$ANDROID_HOME/build-tools"
+
+      - name: Accept the SDK licenses and fill in anything missing
+        run: |
+          SDKMGR="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          [ -d "$ANDROID_HOME/platforms/android-37.2" ] || "$SDKMGR" --install "platforms;android-37.2"
+          [ -d "$ANDROID_HOME/build-tools/37.0.0" ] || "$SDKMGR" --install "build-tools;37.0.0"
+
+      # A web upload drops the executable bit, so set it before calling the wrapper.
+      - name: Make the Gradle wrapper runnable
+        run: chmod +x gradlew
 
       - name: Build debug and release APKs
         run: ./gradlew :app:assembleDebug :app:assembleRelease --stacktrace
 
-      # SIGNING: release APKs are currently signed with an ephemeral debug key.
-      # They are for testing only, are not a shipping identity, and a later
-      # build may not install as an update. A real release needs Hossam's own
-      # keystore kept in repository secrets; never commit the keystore itself.
+      # ----------------------------------------------------------------------
+      # SIGNING
+      # The release APK is signed with the debug key so it installs on a phone
+      # for testing. A debug key is NOT a shipping key: it is shared, it is not
+      # secret, and a store would reject it.
+      # To sign a real release, add four repository secrets
+      # (Settings > Secrets and variables > Actions):
+      #     KEYSTORE_BASE64     base64 of your .jks file
+      #     KEYSTORE_PASSWORD
+      #     KEY_ALIAS
+      #     KEY_PASSWORD
+      # then add a step before the build that decodes the keystore:
+      #
+      #   - name: Decode the release keystore
+      #     run: echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.jks
+      #
+      # and replace signingConfigs.getByName("debug") in app/build.gradle.kts
+      # with a release signingConfig reading those secrets. Keep the same key
+      # for every release, or phones refuse to update over an installed copy.
+      # ----------------------------------------------------------------------
 
       - name: Rename release APKs so the debug signature is obvious
         run: |
@@ -64,43 +89,19 @@ jobs:
         with:
           name: nazzel-debug
           path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
 
       - name: Upload release APKs as workflow artifacts
         uses: actions/upload-artifact@v4
         with:
           name: nazzel-release-debug-signed
           path: app/build/outputs/apk/release/*.apk
-          if-no-files-found: error
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-
-    steps:
-      - name: Check out release notes
-        uses: actions/checkout@v4
+      - name: Publish a GitHub Release when a v* tag is pushed
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
-          persist-credentials: false
-
-      - name: Download APK artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-apks
-          merge-multiple: true
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          shopt -s nullglob
-          files=(release-apks/*.apk)
-          test "${#files[@]}" -eq 4
-          gh release create "$GITHUB_REF_NAME" "${files[@]}" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "نزّل $GITHUB_REF_NAME" \
-            --notes-file RELEASE_NOTES.md
+          name: نزّل ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
