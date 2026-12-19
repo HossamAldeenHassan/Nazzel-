@@ -15,9 +15,14 @@ android {
         applicationId = "com.hossamaldeenhassan.nazzel"
         minSdk = 24
         targetSdk = 37
-        versionCode = 3
-        versionName = if (withFfmpeg) "0.1.1" else "0.1.1-slim"
+        versionCode = 4
+        versionName = if (withFfmpeg) "0.1.2" else "0.1.2-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
+
+        ndk {
+            // Modern phones only: do not bundle the legacy 32-bit native tools.
+            abiFilters += "arm64-v8a"
+        }
     }
 
     buildFeatures {
@@ -50,7 +55,7 @@ android {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
+            include("arm64-v8a")
             isUniversalApk = false
         }
     }
