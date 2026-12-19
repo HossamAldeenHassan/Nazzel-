@@ -99,7 +99,7 @@ class DownloadService : Service() {
             } finally {
                 // Detach so the finished/error notification is not removed
                 // together with the foreground notification.
-                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+                ServiceCompat.stopForeground(this@DownloadService, ServiceCompat.STOP_FOREGROUND_DETACH)
                 stopSelf()
             }
         }
