@@ -18,8 +18,6 @@ android {
         versionCode = 4
         versionName = if (withFfmpeg) "0.1.2" else "0.1.2-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
-        // Do not also set ndk.abiFilters here: AGP rejects combining it
-        // with ABI splits. The splits block below is the single arm64 gate.
     }
 
     buildFeatures {
