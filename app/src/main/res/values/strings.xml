@@ -65,11 +65,11 @@
     <string name="settings_theme_desc">الواجهة داكنة دائمًا في هذا الإصدار</string>
     <string name="settings_ytdlp">أداة التحميل yt-dlp</string>
     <string name="settings_version">الإصدار</string>
-    <string name="settings_check_update">فحص التحديثات تلقائيًا</string>
+    <string name="settings_check_update">فحص تحديث الأداة تلقائيًا (غير مفعّل حاليًا)</string>
     <string name="settings_log">سجل الأخطاء</string>
-    <string name="settings_log_desc">افتح السجل وشارك النص لو حدث خطأ</string>
+    <string name="settings_log_desc">افتح السجل لو حدث خطأ. راجع النص قبل مشاركته؛ الروابط تُنقّح لكن قد تبقى أسماء ملفات.</string>
     <string name="settings_about">حول</string>
-    <string name="settings_about_text">نزّل — تطبيق تحميل ومشاهدة مجاني ومفتوح المصدر. بدون متجر Play.</string>
+    <string name="settings_about_text">نزّل — تطبيق تحميل ومشاهدة مجاني. بدون متجر Play. حمّل فقط ما تملك حق تحميله.</string>
 
     <string name="log_title">سجل الأخطاء</string>
     <string name="log_empty">السجل فارغ.</string>

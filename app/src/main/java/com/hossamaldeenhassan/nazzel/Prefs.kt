@@ -24,7 +24,7 @@ object Prefs {
         sp = ctx.applicationContext.getSharedPreferences("nazzel_prefs", Context.MODE_PRIVATE)
         language = MutableStateFlow(sp.getString("lang", "ar") ?: "ar")
         accent = MutableStateFlow(sp.getString("accent", "blue") ?: "blue")
-        autoUpdate = MutableStateFlow(sp.getBoolean("auto_update", true))
+        autoUpdate = MutableStateFlow(sp.getBoolean("auto_update", false))
         lastUpdateCheck = MutableStateFlow(sp.getLong("last_update_check", 0L))
         toolVersion = MutableStateFlow(sp.getString("tool_version", "") ?: "")
     }

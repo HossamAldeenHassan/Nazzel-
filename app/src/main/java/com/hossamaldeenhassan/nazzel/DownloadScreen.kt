@@ -111,7 +111,9 @@ fun DownloadScreen(pendingUrl: String?, onUrlConsumed: () -> Unit, onOpenLog: ()
         if (!p.isNullOrBlank()) {
             url = p
             onUrlConsumed()
-            fetch(p)
+            // Do not fetch automatically: the user reviews the shared link
+            // and presses fetch, so another app cannot trigger network or
+            // yt-dlp parsing on its own.
         }
     }
 

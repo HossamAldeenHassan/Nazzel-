@@ -82,7 +82,7 @@ class DownloadService : Service() {
                 DownloadBus.state.value = DlState(
                     running = false, progress = 100, stageRes = R.string.dl_done, doneName = name
                 )
-                notify(buildNotification(100, getString(R.string.dl_done) + " — " + name, false, true))
+                notify(buildNotification(100, getString(R.string.dl_done), false, true))
                 AppLog.add("DL", "done " + name)
             } catch (e: NazzelError) {
                 AppLog.error("DL", "failed res=" + e.msgRes, e)
@@ -97,7 +97,10 @@ class DownloadService : Service() {
                 )
                 notify(buildNotification(0, getString(R.string.err_generic), false, true))
             } finally {
-                stopSelfSafely()
+                // Detach so the finished/error notification is not removed
+                // together with the foreground notification.
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+                stopSelf()
             }
         }
     }
@@ -130,6 +133,7 @@ class DownloadService : Service() {
             .setOnlyAlertOnce(true)
             .setContentIntent(openAppIntent())
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
         if (ongoing) b.setProgress(100, progress, progress == 0)
         if (finished) b.setAutoCancel(true)
         return b.build()

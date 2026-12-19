@@ -78,6 +78,12 @@ class MainActivity : ComponentActivity() {
             }
             Intent.ACTION_VIEW -> {
                 val data = intent.data ?: return
+                // Only local content handed over by another app; never let an
+                // external intent make the player stream an arbitrary URL.
+                if (data.scheme != "content") {
+                    AppLog.add("ACT", "rejected non-content view intent")
+                    return
+                }
                 AppLog.add("ACT", "open file intent")
                 PendingPlay.uri = data
                 PendingPlay.name = data.lastPathSegment ?: "file"
@@ -110,7 +116,6 @@ private fun AppRoot(pendingUrlFlow: MutableStateFlow<String?>, onAskNotification
         if (Build.VERSION.SDK_INT >= 33) {
             runCatching { notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS) }
         }
-        onAskNotifications()
     }
 
     BackHandler(enabled = showLog) { showLog = false }

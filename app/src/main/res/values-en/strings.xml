@@ -58,11 +58,11 @@
     <string name="settings_theme_desc">This version is always dark</string>
     <string name="settings_ytdlp">yt-dlp downloader</string>
     <string name="settings_version">Version</string>
-    <string name="settings_check_update">Check for updates automatically</string>
+    <string name="settings_check_update">Check tool updates automatically (not active yet)</string>
     <string name="settings_log">Error log</string>
-    <string name="settings_log_desc">Open the log and share the text if something breaks</string>
+    <string name="settings_log_desc">Open the log if something breaks. Review it before sharing; links are redacted but file names may remain.</string>
     <string name="settings_about">About</string>
-    <string name="settings_about_text">Nazzel — a free, open-source downloader and player. No Play Store.</string>
+    <string name="settings_about_text">Nazzel — a free downloader and player. No Play Store. Download only what you have the right to download.</string>
     <string name="log_title">Error log</string>
     <string name="log_empty">The log is empty.</string>
     <string name="err_generic">Something went wrong</string>

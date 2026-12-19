@@ -15,7 +15,7 @@ android {
         applicationId = "com.hossamaldeenhassan.nazzel"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
+        versionCode = 2
         versionName = if (withFfmpeg) "0.1.0" else "0.1.0-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
     }
@@ -52,11 +52,14 @@ android {
     }
 
     packaging {
+        jniLibs {
+            // yt-dlp/ffmpeg are executed from nativeLibraryDir, so native
+            // libraries must be extracted to real files on disk.
+            useLegacyPackaging = true
+        }
         resources {
             excludes += setOf(
                 "META-INF/DEPENDENCIES",
-                "META-INF/LICENSE*",
-                "META-INF/NOTICE*",
                 "META-INF/*.kotlin_module"
             )
         }

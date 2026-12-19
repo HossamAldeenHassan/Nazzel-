@@ -61,9 +61,46 @@ object Engine {
 
     private fun ffmpegPath(ctx: Context) = ctx.applicationInfo.nativeLibraryDir + "/libffmpeg.so"
 
-    suspend fun fetch(ctx: Context, url: String): MediaInfo = withContext(Dispatchers.IO) {
+    /**
+     * Strict link validation before anything reaches yt-dlp. Without this, a
+     * pasted text starting with a dash could be parsed by yt-dlp as an option
+     * (argument injection, e.g. --exec) instead of a URL.
+     */
+    fun validateUrl(raw: String): String {
+        val url = raw.trim()
+        if (url.isEmpty() || url.any { it.isWhitespace() || it.isISOControl() } || url.startsWith("-")) {
+            throw NazzelError(R.string.err_unsupported, "invalid link")
+        }
+        val uri = Uri.parse(url)
+        val scheme = uri.scheme?.lowercase()
+        val host = uri.host?.lowercase().orEmpty()
+        if ((scheme != "https" && scheme != "http") || host.isEmpty() || uri.userInfo != null) {
+            throw NazzelError(R.string.err_unsupported, "invalid link")
+        }
+        if (host == "localhost" || host.endsWith(".local") || isPrivateHost(host)) {
+            throw NazzelError(R.string.err_unsupported, "local/private host rejected")
+        }
+        return url
+    }
+
+    private fun isPrivateHost(host: String): Boolean {
+        if (host == "::1" || host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) return true
+        val parts = host.split(".")
+        if (parts.size != 4) return false
+        val n = parts.map { it.toIntOrNull() ?: return false }
+        if (n.any { it !in 0..255 }) return false
+        return n[0] == 10 || n[0] == 127 || n[0] == 0 ||
+            (n[0] == 172 && n[1] in 16..31) ||
+            (n[0] == 192 && n[1] == 168) ||
+            (n[0] == 169 && n[1] == 254)
+    }
+
+    private fun hostOf(url: String): String = Uri.parse(url).host ?: "?"
+
+    suspend fun fetch(ctx: Context, rawUrl: String): MediaInfo = withContext(Dispatchers.IO) {
+        val url = validateUrl(rawUrl)
         ensureInit(ctx)
-        AppLog.add("FETCH", url)
+        AppLog.add("FETCH", "host=" + hostOf(url))
         val info = try {
             YoutubeDL.getInstance().getInfo(url)
         } catch (t: Throwable) {
@@ -87,7 +124,7 @@ object Engine {
             qs += Quality(h, false, if (vb > 0) vb + audioBytes else 0L)
         }
         qs += Quality(0, true, audioBytes)
-        AppLog.add("FETCH", "ok: " + heights.size + " heights, title=" + info.title)
+        AppLog.add("FETCH", "ok: " + heights.size + " heights")
         MediaInfo(info.title ?: "", info.uploader ?: "", info.duration, qs)
     }
 
@@ -104,18 +141,24 @@ object Engine {
     /** Downloads into app storage, then publishes the finished file into Movies/Nazzel. */
     suspend fun download(
         ctx: Context,
-        url: String,
+        rawUrl: String,
         q: Quality,
         onStage: (Int) -> Unit
     ): Pair<String, Uri> = withContext(Dispatchers.IO) {
+        val url = validateUrl(rawUrl)
         ensureInit(ctx)
-        val work = File(ctx.getExternalFilesDir(null) ?: ctx.cacheDir, "dl/" + System.currentTimeMillis())
+        // Internal cache only: partial downloads are not exposed through
+        // shared/external storage while they are being produced.
+        val work = File(ctx.cacheDir, "dl/" + System.currentTimeMillis())
         if (!work.mkdirs()) throw NazzelError(R.string.err_save, "cannot create work dir " + work)
         val req = YoutubeDLRequest(url)
         req.addOption("-o", work.absolutePath + "/%(title).80s.%(ext)s")
         req.addOption("-f", selector(q))
         req.addOption("--no-mtime")
         req.addOption("--no-playlist")
+        req.addOption("--ignore-config")
+        req.addOption("--restrict-filenames")
+        req.addOption("--max-filesize", "4G")
         if (BuildConfig.HAS_FFMPEG) {
             req.addOption("--ffmpeg-location", ffmpegPath(ctx))
             if (q.audioOnly) {
@@ -140,14 +183,23 @@ object Engine {
             AppLog.error("DL", "execute failed", t)
             throw mapError(t)
         }
-        val produced = work.listFiles()
-            ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
-            ?.maxByOrNull { it.length() }
-        if (produced == null || produced.length() == 0L) throw NazzelError(R.string.err_no_file, "empty work dir " + work)
-        AppLog.add("DL", "produced " + produced.name + " " + produced.length())
-        val uri = publish(ctx, produced, q.audioOnly)
-        runCatching { work.deleteRecursively() }
-        produced.nameWithoutExtension to uri
+        try {
+            val allowedExt = setOf("mp4", "m4v", "webm", "mkv", "3gp", "mp3", "m4a", "opus", "ogg", "oga", "wav", "flac")
+            val produced = work.listFiles()
+                ?.filter {
+                    it.isFile && it.extension.lowercase() in allowedExt &&
+                        it.canonicalFile.parentFile == work.canonicalFile
+                }
+                ?.maxByOrNull { it.length() }
+            if (produced == null || produced.length() == 0L) {
+                throw NazzelError(R.string.err_no_file, "no media file produced")
+            }
+            AppLog.add("DL", "produced bytes=" + produced.length())
+            val uri = publish(ctx, produced, q.audioOnly)
+            produced.nameWithoutExtension to uri
+        } finally {
+            runCatching { work.deleteRecursively() }
+        }
     }
 
     private fun publish(ctx: Context, src: File, audio: Boolean): Uri {
@@ -163,17 +215,24 @@ object Engine {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                     put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/" + FOLDER)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, (if (audio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES) + "/" + FOLDER)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 val resolver = ctx.contentResolver
                 val uri = resolver.insert(collection, values)
                     ?: throw NazzelError(R.string.err_save, "MediaStore insert returned null")
-                resolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
-                    ?: throw NazzelError(R.string.err_save, "openOutputStream returned null")
-                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                resolver.update(uri, done, null, null)
-                AppLog.add("SAVE", "saved " + name + " -> " + uri)
+                try {
+                    resolver.openOutputStream(uri)?.use { out -> src.inputStream().use { it.copyTo(out) } }
+                        ?: throw NazzelError(R.string.err_save, "openOutputStream returned null")
+                    val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+                    if (resolver.update(uri, done, null, null) < 1) {
+                        throw NazzelError(R.string.err_save, "MediaStore publish failed")
+                    }
+                } catch (t: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw t
+                }
+                AppLog.add("SAVE", "saved")
                 uri
             } else {
                 val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), FOLDER)
@@ -181,7 +240,7 @@ object Engine {
                 val dest = File(dir, name)
                 src.inputStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
                 MediaScannerConnection.scanFile(ctx, arrayOf(dest.absolutePath), arrayOf(mime), null)
-                AppLog.add("SAVE", "saved " + dest.absolutePath)
+                AppLog.add("SAVE", "saved")
                 Uri.fromFile(dest)
             }
         } catch (e: NazzelError) {
@@ -218,9 +277,13 @@ object Engine {
                     MediaStore.MediaColumns.SIZE,
                     MediaStore.Files.FileColumns.MEDIA_TYPE
                 )
-                val sel = MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? AND " +
+                val sel = "(" + MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ? OR " +
+                    MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?) AND " +
                     MediaStore.Files.FileColumns.MEDIA_TYPE + " IN (1,2)"
-                val args = arrayOf(Environment.DIRECTORY_MOVIES + "/" + FOLDER + "%")
+                val args = arrayOf(
+                    Environment.DIRECTORY_MOVIES + "/" + FOLDER + "/%",
+                    Environment.DIRECTORY_MUSIC + "/" + FOLDER + "/%"
+                )
                 ctx.contentResolver.query(uri, proj, sel, args, MediaStore.MediaColumns.DATE_ADDED + " DESC")
                     ?.use { c ->
                         while (c.moveToNext()) {

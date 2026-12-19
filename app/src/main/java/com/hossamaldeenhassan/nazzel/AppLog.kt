@@ -13,6 +13,8 @@ object AppLog {
     data class Entry(val time: Long, val tag: String, val message: String)
 
     private const val MAX = 400
+    private const val MAX_FILE_BYTES = 256 * 1024
+    private val urlRegex = Regex("https?://\\S+")
     private val _entries = MutableStateFlow<List<Entry>>(emptyList())
     val entries: StateFlow<List<Entry>> = _entries
     private var file: File? = null
@@ -24,7 +26,12 @@ object AppLog {
         file = f
         runCatching {
             if (f.exists()) {
-                val tail = f.readLines().takeLast(MAX)
+                // Read only the tail so a long-lived log cannot exhaust memory.
+                val bytes = f.readBytes()
+                val tailBytes = if (bytes.size > MAX_FILE_BYTES) {
+                    bytes.copyOfRange(bytes.size - MAX_FILE_BYTES, bytes.size)
+                } else bytes
+                val tail = String(tailBytes, Charsets.UTF_8).lines().takeLast(MAX)
                 _entries.value = tail.map { line ->
                     Entry(0L, "", line)
                 }
@@ -32,11 +39,28 @@ object AppLog {
         }
     }
 
+    private fun sanitize(message: String): String =
+        urlRegex.replace(message) { m ->
+            val host = runCatching { java.net.URI(m.value).host }.getOrNull()
+            if (host.isNullOrBlank()) "[link]" else "[link host=" + host + "]"
+        }.take(500)
+
     fun add(tag: String, message: String) {
-        val e = Entry(System.currentTimeMillis(), tag, message)
+        val clean = sanitize(message)
+        val e = Entry(System.currentTimeMillis(), tag, clean)
         synchronized(this) {
             _entries.value = (_entries.value + e).takeLast(MAX)
-            runCatching { file?.appendText(fmt.format(Date(e.time)) + " [" + tag + "] " + message + "\n") }
+            runCatching {
+                val f = file ?: return@runCatching
+                if (f.exists() && f.length() > MAX_FILE_BYTES) {
+                    val keep = _entries.value.takeLast(MAX / 2)
+                    f.writeText(keep.joinToString("\n") { old ->
+                        if (old.time == 0L) old.message
+                        else fmt.format(Date(old.time)) + " [" + old.tag + "] " + old.message
+                    } + "\n")
+                }
+                f.appendText(fmt.format(Date(e.time)) + " [" + tag + "] " + clean + "\n")
+            }
         }
     }
 

@@ -17,6 +17,11 @@ local.properties
 # Signing material — never commit a keystore
 *.jks
 *.keystore
+*.p12
+.env
+.env.*
+*.apk
+*.aab
 keystore.properties
 
 # Wrapper jar must stay committed
