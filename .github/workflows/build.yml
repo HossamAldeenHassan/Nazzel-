@@ -1,4 +1,4 @@
-name: Build APKs
+name: Build APK
 
 on:
   push:
@@ -33,8 +33,7 @@ jobs:
           java-version: '17'
 
       # No android-actions/setup-android step: the GitHub Ubuntu runner already
-      # provides the Android SDK and sdkmanager. Run 50428057726 failed inside
-      # setup-android@v3 before Gradle ever started.
+      # provides the Android SDK and sdkmanager.
       - name: Install the SDK platform and build tools this project needs
         run: |
           export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
@@ -43,36 +42,27 @@ jobs:
 
       # gradlew is stored without the executable bit (mode 100644), so run it
       # through sh instead of executing it directly.
-      - name: Build debug and release APKs
-        run: sh ./gradlew :app:assembleDebug :app:assembleRelease --stacktrace
+      # Modern phones only: build the single arm64-v8a release APK. Do not
+      # build or upload the legacy armeabi-v7a variant or a debug artifact.
+      - name: Build the arm64-v8a release APK
+        run: sh ./gradlew :app:assembleRelease --stacktrace
 
-      # SIGNING: release APKs are currently signed with an ephemeral debug key.
-      # They are for testing only, are not a shipping identity, and a later
+      # SIGNING: the release APK is currently signed with an ephemeral debug
+      # key. It is for testing only, is not a shipping identity, and a later
       # build may not install as an update. A real release needs Hossam's own
       # keystore kept in repository secrets; never commit the keystore itself.
-
-      - name: Rename release APKs so the debug signature is obvious
+      - name: Rename the APK so the debug signature is obvious
         run: |
           cd app/build/outputs/apk/release
-          shopt -s nullglob
-          files=(app-*-release.apk)
-          test "${#files[@]}" -eq 2
-          for f in "${files[@]}"; do
-            mv "$f" "${f%-release.apk}-release-debug-signed.apk"
-          done
+          test -f app-arm64-v8a-release.apk
+          mv app-arm64-v8a-release.apk app-arm64-v8a-release-debug-signed.apk
+          test "$(find . -maxdepth 1 -name '*.apk' | wc -l)" -eq 1
 
-      - name: Upload debug APKs as workflow artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: nazzel-debug
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-
-      - name: Upload release APKs as workflow artifacts
+      - name: Upload the single APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: nazzel-release-debug-signed
-          path: app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/app-arm64-v8a-release-debug-signed.apk
           if-no-files-found: error
 
   release:
@@ -89,7 +79,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download APK artifacts
+      - name: Download the APK artifact
         uses: actions/download-artifact@v4
         with:
           path: release-apks
@@ -101,7 +91,7 @@ jobs:
         run: |
           shopt -s nullglob
           files=(release-apks/*.apk)
-          test "${#files[@]}" -eq 4
+          test "${#files[@]}" -eq 1
           gh release create "$GITHUB_REF_NAME" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
             --title "نزّل $GITHUB_REF_NAME" \
