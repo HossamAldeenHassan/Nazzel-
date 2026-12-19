@@ -1,0 +1,85 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// -PnoFfmpeg builds the slim variant: no bundled ffmpeg, so no stream merging and no MP3 conversion.
+val withFfmpeg = !project.hasProperty("noFfmpeg")
+
+android {
+    namespace = "com.hossamaldeenhassan.nazzel"
+    compileSdk = 37
+    compileSdkMinor = 2
+
+    defaultConfig {
+        applicationId = "com.hossamaldeenhassan.nazzel"
+        minSdk = 24
+        targetSdk = 37
+        versionCode = 1
+        versionName = if (withFfmpeg) "0.1.0" else "0.1.0-slim"
+        buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            signingConfig = signingConfigs.getByName("debug")
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += setOf(
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/*.kotlin_module"
+            )
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.core:core-ktx:1.20.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
+
+    implementation(platform("androidx.compose:compose-bom:2026.12.00"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation("androidx.compose.ui:ui-tooling-preview")
+    implementation("androidx.compose.material3:material3")
+
+    implementation("androidx.media3:media3-exoplayer:1.11.1")
+    implementation("androidx.media3:media3-ui:1.11.1")
+
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    if (withFfmpeg) {
+        implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
+    }
+}

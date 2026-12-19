@@ -1,0 +1,23 @@
+# Gradle / Android build output
+.gradle/
+build/
+app/build/
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Local machine only — never commit this
+local.properties
+
+# IDE
+.idea/
+*.iml
+.DS_Store
+
+# Signing material — never commit a keystore
+*.jks
+*.keystore
+keystore.properties
+
+# Wrapper jar must stay committed
+!gradle/wrapper/gradle-wrapper.jar

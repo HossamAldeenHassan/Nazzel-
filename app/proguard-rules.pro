@@ -1,0 +1,6 @@
+-keep class com.yausername.youtubedl_android.** { *; }
+-keep class com.fasterxml.jackson.** { *; }
+-dontwarn com.fasterxml.jackson.**
+-dontwarn okhttp3.**
+-dontwarn org.apache.**
+-dontoptimize

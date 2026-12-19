@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- PLACEHOLDER NAME: change this and values-en/strings.xml to rename the app. -->
+    <string name="app_name">نزّل</string>
+
+    <string name="tab_download">التحميل</string>
+    <string name="tab_player">المشغل</string>
+    <string name="tab_tools">الأدوات</string>
+    <string name="tab_settings">الإعدادات</string>
+
+    <string name="download_title">تحميل فيديو أو صوت</string>
+    <string name="url_hint">ألصق رابط الفيديو هنا</string>
+    <string name="action_paste">لصق</string>
+    <string name="action_fetch">جلب الجودات</string>
+    <string name="action_fetching">جارٍ جلب الجودات…</string>
+    <string name="action_download">تحميل</string>
+    <string name="action_cancel">إلغاء</string>
+    <string name="action_share">مشاركة</string>
+    <string name="action_refresh">تحديث</string>
+    <string name="action_open">تشغيل</string>
+    <string name="action_close">إغلاق</string>
+    <string name="action_clear">مسح</string>
+    <string name="action_update_tool">تحديث أداة التحميل</string>
+    <string name="empty_url">ألصق رابطًا أولًا</string>
+    <string name="empty_formats">لا توجد جودات متاحة لهذا الرابط</string>
+    <string name="quality_best">أفضل جودة</string>
+    <string name="quality_audio">صوت فقط (MP3)</string>
+    <string name="label_choose_quality">اختر الجودة</string>
+    <string name="label_unknown_size">حجم غير معروف</string>
+
+    <string name="dl_starting">بدء التحميل…</string>
+    <string name="dl_progress">جارٍ التحميل %1$d%%</string>
+    <string name="dl_merging">جارٍ الدمج والتحويل…</string>
+    <string name="dl_saving">جارٍ الحفظ في مجلد الأفلام…</string>
+    <string name="dl_done">تم التحميل بنجاح</string>
+    <string name="dl_channel">التحميلات</string>
+    <string name="dl_channel_desc">إشعارات تقدّم التحميل</string>
+    <string name="dl_channel_title">جارٍ التحميل</string>
+
+    <string name="player_title">الملفات في Movies/Nazzel</string>
+    <string name="player_empty">لا توجد ملفات بعد. حمّل فيديو من تبويب التحميل وسيظهر هنا.</string>
+    <string name="player_speed">السرعة</string>
+    <string name="player_repeat">تكرار</string>
+    <string name="player_repeat_on">تكرار: مفعّل</string>
+    <string name="player_repeat_off">تكرار: مغلق</string>
+    <string name="player_error">تعذّر تشغيل الملف</string>
+    <string name="player_now_playing">يعمل الآن</string>
+
+    <string name="tools_title">الأدوات</string>
+    <string name="tools_soon">قريبًا</string>
+    <string name="tools_convert">تحويل الصيغ</string>
+    <string name="tools_ringtone">صناعة نغمة رنين</string>
+    <string name="tools_compress">ضغط الفيديو</string>
+    <string name="tools_bg_remove">إزالة الخلفية</string>
+    <string name="tools_browser">متصفح داخلي</string>
+    <string name="tools_lock">قفل التطبيق</string>
+    <string name="tools_updates">تحديثات التطبيق</string>
+
+    <string name="settings_title">الإعدادات</string>
+    <string name="settings_language">اللغة</string>
+    <string name="settings_lang_ar">العربية</string>
+    <string name="settings_lang_en">English</string>
+    <string name="settings_accent">لون الواجهة</string>
+    <string name="settings_theme">المظهر الداكن</string>
+    <string name="settings_theme_desc">الواجهة داكنة دائمًا في هذا الإصدار</string>
+    <string name="settings_ytdlp">أداة التحميل yt-dlp</string>
+    <string name="settings_version">الإصدار</string>
+    <string name="settings_check_update">فحص التحديثات تلقائيًا</string>
+    <string name="settings_log">سجل الأخطاء</string>
+    <string name="settings_log_desc">افتح السجل وشارك النص لو حدث خطأ</string>
+    <string name="settings_about">حول</string>
+    <string name="settings_about_text">نزّل — تطبيق تحميل ومشاهدة مجاني ومفتوح المصدر. بدون متجر Play.</string>
+
+    <string name="log_title">سجل الأخطاء</string>
+    <string name="log_empty">السجل فارغ.</string>
+
+    <string name="err_generic">حدث خطأ غير متوقع</string>
+    <string name="err_network">لا يوجد اتصال بالإنترنت</string>
+    <string name="err_unsupported">الرابط غير مدعوم</string>
+    <string name="err_unavailable">الفيديو غير متاح أو خاص</string>
+    <string name="err_signin">الموقع يطلب تسجيل الدخول للتحقق</string>
+    <string name="err_forbidden">الموقع رفض الطلب (403)</string>
+    <string name="err_extract">تعذّر استخراج بيانات الفيديو</string>
+    <string name="err_ffmpeg">أداة الدمج ffmpeg غير متاحة</string>
+    <string name="err_format">الجودة المطلوبة غير متاحة لهذا الرابط</string>
+    <string name="err_permission_storage">تم رفض إذن التخزين، لا يمكن حفظ الملف</string>
+    <string name="err_permission_notifications">تم رفض إذن الإشعارات، لن يظهر تقدّم التحميل</string>
+    <string name="err_save">تعذّر حفظ الملف في مجلد الأفلام</string>
+    <string name="err_tool_init">تعذّر تشغيل أداة التحميل</string>
+    <string name="err_tool_update">تعذّر تحديث أداة التحميل</string>
+    <string name="err_no_file">لم يتم العثور على الملف بعد التحميل</string>
+    <string name="err_empty_url">الرابط فارغ</string>
+    <string name="err_merge_unavailable">هذه الجودة تحتاج دمج الصوت مع الفيديو، والدمج غير متاح في هذه النسخة التجريبية. اختر جودة أقل.</string>
+    <string name="quality_audio_plain">صوت فقط</string>
+</resources>
