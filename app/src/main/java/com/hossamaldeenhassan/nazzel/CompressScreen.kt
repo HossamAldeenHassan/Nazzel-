@@ -18,7 +18,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -192,11 +191,12 @@ fun CompressCard() {
                             throw NazzelError(R.string.err_generic, "download service did not start")
                         }
                     }
+                    val finishedName = doneName
                     val downloaded = Engine.listPlayables(ctx).firstOrNull {
                         it.isVideo && it.uri.toString() !in beforeUris &&
-                            (doneName == null || it.name.startsWith(doneName))
+                            (finishedName == null || it.name.startsWith(finishedName))
                     } ?: Engine.listPlayables(ctx).firstOrNull {
-                        it.isVideo && doneName != null && it.name.startsWith(doneName)
+                        it.isVideo && finishedName != null && it.name.startsWith(finishedName)
                     } ?: throw NazzelError(R.string.err_no_file, "downloaded file not found")
                     uri = downloaded.uri
                     progressBase = 45
