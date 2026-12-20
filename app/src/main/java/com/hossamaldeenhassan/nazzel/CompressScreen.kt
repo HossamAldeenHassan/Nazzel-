@@ -380,9 +380,9 @@ fun CompressCard() {
 
             val r = result
             if (r != null && !running) {
-                val saved = if (r.beforeBytes > 0) {
-                    (100 - r.afterBytes * 100 / r.beforeBytes).coerceIn(-999, 100)
-                } else 0
+                val saved: Long = if (r.beforeBytes > 0) {
+                    (100L - r.afterBytes * 100L / r.beforeBytes).coerceIn(-999L, 100L)
+                } else 0L
                 Text(
                     stringResource(R.string.compress_done) + " — " + r.name,
                     style = MaterialTheme.typography.bodyMedium
