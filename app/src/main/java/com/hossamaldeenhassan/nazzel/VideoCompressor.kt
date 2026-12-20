@@ -120,8 +120,8 @@ object VideoCompressor {
         if (!BuildConfig.HAS_FFMPEG) {
             throw NazzelError(R.string.err_compress_unavailable, "slim build has no ffmpeg")
         }
-        val probe = probe(ctx, uri)
-        if (probe.sizeBytes > MAX_INPUT_BYTES) {
+        val info = probe(ctx, uri)
+        if (info.sizeBytes > MAX_INPUT_BYTES) {
             throw NazzelError(R.string.err_compress_too_large, "input over 4 GB")
         }
         val targetBytes = options.targetMb?.let {
@@ -130,7 +130,7 @@ object VideoCompressor {
             }
             (it * 1024.0 * 1024.0).toLong()
         }
-        if (targetBytes != null && probe.durationMs <= 0L) {
+        if (targetBytes != null && info.durationMs <= 0L) {
             throw NazzelError(R.string.err_compress_target, "duration unknown")
         }
 
@@ -145,7 +145,7 @@ object VideoCompressor {
             throw NazzelError(R.string.err_save, "cannot create compress work dir")
         }
         try {
-            val ext = probe.name.substringAfterLast('.', "").lowercase()
+            val ext = info.name.substringAfterLast('.', "").lowercase()
                 .takeIf { it in allowedExtensions } ?: "mp4"
             val input = File(work, "input.$ext")
             val output = File(work, "output.mp4")
@@ -154,7 +154,7 @@ object VideoCompressor {
 
             onProgress(1)
             copyInput(ctx, uri, input) { copied ->
-                val total = probe.sizeBytes
+                val total = info.sizeBytes
                 if (total > 0) onProgress(1 + (copied * 4L / total).toInt().coerceIn(0, 4))
             }
             val before = input.length()
@@ -189,7 +189,7 @@ object VideoCompressor {
             }
 
             if (targetBytes != null) {
-                val durationSec = probe.durationMs / 1000.0
+                val durationSec = info.durationMs / 1000.0
                 val totalKbps = (targetBytes * 8.0 / durationSec / 1000.0).toInt()
                 val audioKbps = min(options.preset.audioKbps, max(32, totalKbps / 8))
                 val videoKbps = totalKbps - audioKbps
@@ -207,7 +207,7 @@ object VideoCompressor {
                         "-passlogfile", File(work, "pass").absolutePath,
                         "-an", "-f", "null", "/dev/null"
                     ),
-                    probe.durationMs
+                    info.durationMs
                 ) { pct -> onProgress(5 + pct * 45 / 100) }
                 runFfmpeg(
                     ffmpeg,
@@ -220,7 +220,7 @@ object VideoCompressor {
                     ) + audioArgs(audioEncoder, audioKbps) + listOf(
                         "-movflags", "+faststart", output.absolutePath
                     ),
-                    probe.durationMs
+                    info.durationMs
                 ) { pct -> onProgress(50 + pct * 45 / 100) }
             } else {
                 val qualityArgs = if (videoEncoder == "libx264") {
@@ -234,7 +234,7 @@ object VideoCompressor {
                         audioArgs(audioEncoder, options.preset.audioKbps) + listOf(
                             "-movflags", "+faststart", output.absolutePath
                         ),
-                    probe.durationMs
+                    info.durationMs
                 ) { pct -> onProgress(5 + pct * 90 / 100) }
             }
 
@@ -243,7 +243,7 @@ object VideoCompressor {
                 throw NazzelError(R.string.err_compress_failed, "ffmpeg produced no output")
             }
             onProgress(97)
-            val displayName = outputDisplayName(probe.name)
+            val displayName = outputDisplayName(info.name)
             val published = Engine.publishCompressed(ctx, output, displayName)
             onProgress(100)
             AppLog.add("COMPRESS", "done before=$before after=${output.length()}")
