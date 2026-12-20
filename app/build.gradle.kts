@@ -15,8 +15,8 @@ android {
         applicationId = "com.hossamaldeenhassan.nazzel"
         minSdk = 24
         targetSdk = 37
-        versionCode = 4
-        versionName = if (withFfmpeg) "0.1.2" else "0.1.2-slim"
+        versionCode = 5
+        versionName = if (withFfmpeg) "0.1.3" else "0.1.3-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
     }
 

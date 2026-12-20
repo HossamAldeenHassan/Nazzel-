@@ -64,6 +64,15 @@ object Engine {
 
     private fun ffmpegPath(ctx: Context) = ctx.applicationInfo.nativeLibraryDir + "/libffmpeg.so"
 
+    /** Lazily initialises yt-dlp and FFmpeg for the local tools. */
+    suspend fun ensureTools(ctx: Context) = ensureInit(ctx)
+
+    fun ffmpegExecutable(ctx: Context): String = ffmpegPath(ctx)
+
+    /** Publishes a locally compressed video as a new Movies/Nazzel entry. */
+    fun publishCompressed(ctx: Context, src: File, displayName: String): Uri =
+        publish(ctx, src, audio = false, displayName = displayName)
+
     /**
      * Strict link validation before anything reaches yt-dlp. Without this, a
      * pasted text starting with a dash could be parsed by yt-dlp as an option
@@ -205,8 +214,8 @@ object Engine {
         }
     }
 
-    private fun publish(ctx: Context, src: File, audio: Boolean): Uri {
-        val name = src.name
+    private fun publish(ctx: Context, src: File, audio: Boolean, displayName: String? = null): Uri {
+        val name = displayName ?: src.name
         val mime = mimeOf(src.extension, audio)
         return try {
             if (Build.VERSION.SDK_INT >= 29) {
@@ -240,7 +249,13 @@ object Engine {
             } else {
                 val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), FOLDER)
                 if (!dir.exists() && !dir.mkdirs()) throw NazzelError(R.string.err_save, "cannot create " + dir)
-                val dest = File(dir, name)
+                var dest = File(dir, name)
+                if (dest.exists()) {
+                    // Never overwrite an existing file on legacy storage.
+                    val stem = name.substringBeforeLast('.', name)
+                    val ext = name.substringAfterLast('.', "")
+                    dest = File(dir, stem + "-" + System.currentTimeMillis() + if (ext.isEmpty()) "" else ".$ext")
+                }
                 src.inputStream().use { input -> dest.outputStream().use { input.copyTo(it) } }
                 MediaScannerConnection.scanFile(ctx, arrayOf(dest.absolutePath), arrayOf(mime), null)
                 AppLog.add("SAVE", "saved")

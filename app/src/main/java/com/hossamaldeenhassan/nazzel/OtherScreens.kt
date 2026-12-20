@@ -156,7 +156,6 @@ fun ToolsScreen() {
     val items = listOf(
         R.string.tools_convert,
         R.string.tools_ringtone,
-        R.string.tools_compress,
         R.string.tools_bg_remove,
         R.string.tools_browser,
         R.string.tools_lock,
@@ -167,6 +166,7 @@ fun ToolsScreen() {
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item { Text(stringResource(R.string.tools_title), style = MaterialTheme.typography.titleLarge) }
+        item { CompressCard() }
         items(items) { res ->
             Card(
                 Modifier.fillMaxWidth(),
