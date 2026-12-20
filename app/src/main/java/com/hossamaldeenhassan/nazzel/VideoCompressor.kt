@@ -363,8 +363,8 @@ object VideoCompressor {
         val process = ProcessBuilder(command)
             .redirectErrorStream(true)
             .start()
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCancellation {
-            runCatching { process.destroy() }
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) runCatching { process.destroy() }
         }
         try {
             val output = StringBuilder()
