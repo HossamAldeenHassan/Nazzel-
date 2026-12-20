@@ -1,0 +1,59 @@
+name: Build Nazzel Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "desktop/**"
+      - ".github/workflows/build-desktop.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nazzel-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test and build one Windows package
+        shell: pwsh
+        working-directory: desktop
+        run: .\build-windows.ps1 -InstallTools -Python python
+
+      - name: Verify single executable and tools
+        shell: pwsh
+        run: |
+          $package = "desktop/dist/NazzelDesktop-Windows"
+          $required = @(
+            "$package/NazzelDesktop.exe",
+            "$package/tools/yt-dlp.exe",
+            "$package/tools/ffmpeg.exe",
+            "$package/tools/ffprobe.exe"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) { throw "Missing $file" }
+          }
+          $exeCount = @(Get-ChildItem $package -Filter "*.exe" -File).Count
+          if ($exeCount -ne 1) { throw "Expected one app executable, found $exeCount" }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nazzel-desktop-windows
+          path: desktop/dist/NazzelDesktop-Windows/**
+          if-no-files-found: error
+          retention-days: 14
