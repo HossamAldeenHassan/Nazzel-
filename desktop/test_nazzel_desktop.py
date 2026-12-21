@@ -294,14 +294,15 @@ class ValidationTests(unittest.TestCase):
                 app.DownloadRequest("https://t.me/telegram/459", Path(tmp), "حتى 360p", subtitles=True),
                 Path("yt-dlp"), Path("ffmpeg"),
             )
-            self.assertTrue(any(".80B" in part for part in single_cmd))
-            self.assertFalse(any(".180B" in part for part in single_cmd))
+            self.assertTrue(any("%(title)." in part and "B [" in part for part in single_cmd))
+            self.assertIn("--windows-filenames", single_cmd)
+            self.assertNotIn("--restrict-filenames", single_cmd)
             self.assertIn("ar,en", single_cmd)
             list_cmd = app.build_download_command(
                 app.DownloadRequest("https://example.com/list", Path(tmp), "حتى 360p", playlist=True),
                 Path("yt-dlp"), Path("ffmpeg"),
             )
-            self.assertTrue(any(".70B" in part for part in list_cmd))
+            self.assertTrue(any("%(playlist_index)02d - %(title)." in part for part in list_cmd))
         # Subtitle 429 detection triggers retry-without-subtitles path cleanly.
         self.assertTrue(app.is_subtitle_rate_limit(
             ["ERROR: Unable to download video subtitles for 'ar': HTTP Error 429: Too Many Requests"]
@@ -347,6 +348,29 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("حلقة واحدة في نفس الوقت: أخف على الجهاز", source_text)
         self.assertIn("حلقتان معًا: قد تخلص المجموعة أسرع", source_text)
         self.assertIn("أبطأ وضع، ويحاول يطلع أصغر ملف", source_text)
+
+    def test_v017_unicode_title_is_preserved_safely(self):
+        title = "《一生一世》片尾曲MV《續寫》單依純 再重來一次也會記得愛你這件事 | 愛奇藝"
+        with tempfile.TemporaryDirectory() as tmp:
+            cmd = app.build_download_command(
+                app.DownloadRequest("https://www.youtube.com/watch?v=tF3Ie4chm_g", Path(tmp), "حتى 720p"),
+                Path("yt-dlp"), Path("ffmpeg"),
+            )
+            self.assertIn("--windows-filenames", cmd)
+            self.assertNotIn("--restrict-filenames", cmd)
+            template = cmd[cmd.index("--output") + 1]
+            budget = int(template.split("%(title).")[1].split("B")[0])
+            self.assertGreaterEqual(budget, len(title.encode("utf-8")))
+            # Simulate yt-dlp's byte truncation + Windows sanitisation.
+            stem = app.truncate_utf8_bytes(title, budget).replace("|", "｜")
+            filename = f"{stem} [tF3Ie4chm_g].mp4"
+            self.assertIn("一生一世", filename)
+            self.assertIn("單依純", filename)
+            self.assertIn("愛奇藝", filename)
+            self.assertNotIn("|", filename)
+            self.assertLessEqual(len((Path(tmp) / filename).as_posix().encode("utf-8")), 240)
+        self.assertLess(app.output_title_byte_budget(Path("C:/" + "x" * 150)),
+                        app.output_title_byte_budget(Path("C:/Downloads")))
 
 
 if __name__ == "__main__":

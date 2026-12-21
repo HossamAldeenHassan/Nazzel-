@@ -211,6 +211,26 @@ class DownloadRequest:
     episode_number: int | None = None
 
 
+def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate by UTF-8 bytes without splitting a character."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def output_title_byte_budget(output_dir: Path, playlist: bool = False) -> int:
+    """Keep as much original Unicode title as the output path safely allows.
+
+    The old fixed 80-byte cap was not the main problem: --restrict-filenames
+    stripped Chinese/Arabic entirely, leaving e.g. ``MV [id]``. Reserve room
+    for `` [id].ext`` (and a playlist prefix), cap the title at 160 bytes,
+    and shrink it for long output folders to stay below legacy MAX_PATH."""
+    reserve = 30 if playlist else 24
+    available = 240 - len(str(output_dir).encode("utf-8")) - reserve
+    return max(60, min(160, available))
+
+
 def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | None) -> list[str]:
     url = validate_url(req.url)
     if req.quality not in QUALITY_FORMATS:
@@ -224,14 +244,14 @@ def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | No
     elif series and req.episode_number is not None:
         template = f"{series} - الحلقة {req.episode_number:02d} [%(id)s].%(ext)s"
     elif req.playlist:
-        template = "%(playlist_index)02d - %(title).70B [%(id)s].%(ext)s"
+        template = f"%(playlist_index)02d - %(title).{output_title_byte_budget(output_dir, playlist=True)}B [%(id)s].%(ext)s"
     else:
-        template = "%(title).80B [%(id)s].%(ext)s"
+        template = f"%(title).{output_title_byte_budget(output_dir)}B [%(id)s].%(ext)s"
     command = [
         str(yt_dlp),
         "--ignore-config",
         "--yes-playlist" if req.playlist else "--no-playlist",
-        "--restrict-filenames",
+        "--windows-filenames",  # preserve Arabic/Chinese; only replace Windows-illegal chars
         "--max-filesize", MAX_DOWNLOAD,
         "--newline",
         "--progress",
