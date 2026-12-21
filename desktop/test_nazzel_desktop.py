@@ -347,7 +347,7 @@ class ValidationTests(unittest.TestCase):
         self.assertIn('self.target_var.trace_add("write"', source_text)
         self.assertIn("حلقة واحدة في نفس الوقت: أخف على الجهاز", source_text)
         self.assertIn("حلقتان معًا: قد تخلص المجموعة أسرع", source_text)
-        self.assertIn("أبطأ وضع وقد يأخذ وقتًا قريبًا من مدة الحلقة", source_text)
+        self.assertIn("حلقة 46 دقيقة أخذت 12.3 دقيقة", source_text)
 
     def test_v017_unicode_title_is_preserved_safely(self):
         title = "《一生一世》片尾曲MV《續寫》單依純 再重來一次也會記得愛你這件事 | 愛奇藝"
@@ -377,13 +377,13 @@ class ValidationTests(unittest.TestCase):
         # Duration inferred from the bitrate cap is about 12 minutes; the
         # calibrated estimate must land near the real result, not 89.9MB.
         est = app.estimate_compress_bytes(
-            int(153.5 * 1024 * 1024), 720, "حتى 480p", "متوازن", "أصغر حجم")
+            int(153.5 * 1024 * 1024), 46 * 60, "حتى 480p", "متوازن", "أصغر حجم")
         self.assertGreater(est, 94 * 1024 * 1024)
         self.assertLess(est, 105 * 1024 * 1024)
-        low, high = app.estimate_time_range_seconds(720, "أصغر حجم")
+        low, high = app.estimate_time_range_seconds(46 * 60, "أصغر حجم")
         self.assertLess(low, 736.7)
         self.assertGreater(high, 736.7)
-        fast_low, fast_high = app.estimate_time_range_seconds(720, "سريع")
+        fast_low, fast_high = app.estimate_time_range_seconds(46 * 60, "سريع")
         self.assertLess(fast_low, low)
         self.assertLess(fast_high, high)
         with tempfile.TemporaryDirectory() as tmp:

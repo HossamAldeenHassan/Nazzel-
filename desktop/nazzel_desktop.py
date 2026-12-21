@@ -94,7 +94,7 @@ SPEED_PRESETS = {"سريع": "veryfast", "متوازن": "fast", "أصغر حج�
 SPEED_NOTES = {
     "سريع": "سريع: يخلص أسرع، والجودة أقل شوية، والحجم قد يكون أكبر قليلًا.",
     "متوازن": "متوازن: وقت أطول من السريع، وتفاصيل أوضح، وحجم وسط.",
-    "أصغر حجم": "أصغر حجم: أبطأ وضع وقد يأخذ وقتًا قريبًا من مدة الحلقة أو أكثر على لابتوب ضعيف؛ «سريع» غالبًا حجم قريب بوقت أقل بكثير.",
+    "أصغر حجم": "أصغر حجم: أبطأ وضع؛ حلقة 46 دقيقة أخذت 12.3 دقيقة على لابتوب ضعيف، و«سريع» غالبًا حجم قريب بوقت أقل.",
 }
 PARALLEL_NOTES = {
     "١": "حلقة واحدة في نفس الوقت: أخف على الجهاز، وهي الاختيار الأفضل للابتوب الضعيف.",
@@ -468,22 +468,33 @@ def estimate_compress_bytes(
     resolution_util = {360: 0.85, 480: 0.95, 720: 1.0, 1080: 1.0}.get(height or 1080, 1.0)
     kbps = max(120.0, cap * speed_util * resolution_util)
     audio = 64 if kbps < 400 else 96 if kbps < 800 else 128
-    return int((kbps + audio) * 1000 / 8 * duration * 1.08)
+    cap_total_kbps = kbps + audio
+    # Already-efficient long episodes: Hossam's 46-minute, 153.5MB file
+    # (466 kbps source) came out at 99.2MB (288 kbps total), far below a
+    # cap-only estimate. Bound the estimate by a source-efficiency model
+    # as well and take the lower, more honest of the two.
+    source_total_kbps = source_bytes * 8 / duration / 1000
+    quality_factor = {"جودة عالية": 0.80, "متوازن": 0.62, "حجم أصغر": 0.50, "أصغر حجم": 0.40}.get(preset, 0.62)
+    speed_factor = {"سريع": 0.95, "متوازن": 1.0, "أصغر حجم": 1.02}.get(speed, 1.0)
+    source_model_kbps = source_total_kbps * quality_factor * resolution_util * speed_factor
+    total_kbps = min(cap_total_kbps, source_model_kbps)
+    return int(total_kbps * 1000 / 8 * duration * 1.03)
 
 
 def estimate_time_range_seconds(duration: float | None, speed: str) -> tuple[float, float] | None:
     """Conservative wall-time range from measured laptop ratios.
 
-    Antigravity's 120s 720p clip: fast 3.09x, balanced 2.18x, smallest
-    1.59x. A longer/complex episode in smallest mode took about real time
-    on Hossam's laptop, so the slow end must say so honestly."""
+    Antigravity's 120s clip was slower per minute (short-clip overhead),
+    while Hossam's real 46-minute episode in smallest mode took 12.3
+    minutes (3.7x). The range is calibrated to long episodes and still
+    warns that smallest is the slow choice."""
     if not duration or duration <= 0:
         return None
     factors = {
-        "سريع": (3.0, 1.4),
-        "متوازن": (2.1, 1.0),
-        "أصغر حجم": (1.6, 0.85),
-    }.get(speed, (2.0, 1.0))
+        "سريع": (8.0, 4.0),
+        "متوازن": (6.0, 3.0),
+        "أصغر حجم": (5.0, 2.5),
+    }.get(speed, (6.0, 3.0))
     return duration / factors[0], duration / factors[1]
 
 
