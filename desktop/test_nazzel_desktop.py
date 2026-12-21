@@ -282,6 +282,39 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("دقيقة", app.format_eta(125))
         self.assertEqual(app.parse_ffmpeg_speed("speed=2.5x"), 2.5)
 
+    def test_v016_rtl_maxpath_subtitle_fallback_and_priority(self):
+        # Mixed Arabic + Latin/number strings get RLM/LRM markers without losing text.
+        wrapped = app.rtl_text("حتى 720p")
+        self.assertTrue(wrapped.startswith("\u200f") and wrapped.endswith("\u200f"))
+        self.assertIn("\u200e720p\u200e", wrapped)
+        self.assertEqual(app.rtl_text("English only"), "English only")
+        # Shortened templates avoid Windows MAX_PATH failures on long Telegram captions.
+        with tempfile.TemporaryDirectory() as tmp:
+            single_cmd = app.build_download_command(
+                app.DownloadRequest("https://t.me/telegram/459", Path(tmp), "حتى 360p", subtitles=True),
+                Path("yt-dlp"), Path("ffmpeg"),
+            )
+            self.assertTrue(any(".80B" in part for part in single_cmd))
+            self.assertFalse(any(".180B" in part for part in single_cmd))
+            self.assertIn("ar,en", single_cmd)
+            list_cmd = app.build_download_command(
+                app.DownloadRequest("https://example.com/list", Path(tmp), "حتى 360p", playlist=True),
+                Path("yt-dlp"), Path("ffmpeg"),
+            )
+            self.assertTrue(any(".70B" in part for part in list_cmd))
+        # Subtitle 429 detection triggers retry-without-subtitles path cleanly.
+        self.assertTrue(app.is_subtitle_rate_limit(
+            ["ERROR: Unable to download video subtitles for 'ar': HTTP Error 429: Too Many Requests"]
+        ))
+        self.assertFalse(app.is_subtitle_rate_limit(["ERROR: Video unavailable"]))
+        # Safe cleanup helper removes partial output without throwing.
+        with tempfile.TemporaryDirectory() as tmp:
+            part = Path(tmp) / "partial.mp4"
+            part.write_bytes(b"abc")
+            self.assertTrue(app.remove_file_quietly(part))
+            self.assertFalse(part.exists())
+            self.assertFalse(app.remove_file_quietly(part))
+
 
 if __name__ == "__main__":
     unittest.main()

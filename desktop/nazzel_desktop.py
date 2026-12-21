@@ -26,7 +26,56 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.5"
+APP_VERSION = "0.1.6"
+WINDOWS_BELOW_NORMAL = 0x00004000
+
+
+def ffmpeg_creationflags() -> int:
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if os.name == "nt":
+        flags |= WINDOWS_BELOW_NORMAL
+    return flags
+
+
+def rtl_text(text: str) -> str:
+    """Keep mixed Arabic + Latin/number strings ordered properly in Tk 8.6.
+
+    Windows Tk uses an LTR base paragraph direction by default, which moves
+    trailing punctuation left and turns 'حتى 720p' into 'pحتى 720'. Wrapping
+    with RLM (U+200F) and isolating ASCII tokens with LRM (U+200E) fixes both
+    without reversing Arabic characters (Uniscribe already shapes Arabic).
+    """
+    if not text or not re.search(r"[\u0600-\u06FF]", text):
+        return text
+    lines_out = []
+    for line in text.splitlines():
+        if not re.search(r"[\u0600-\u06FF]", line):
+            lines_out.append(line)
+            continue
+        fixed = re.sub(
+            r"([A-Za-z0-9][A-Za-z0-9._:/+\-]*)",
+            lambda m: f"\u200e{m.group(1)}\u200e",
+            line,
+        )
+        lines_out.append(f"\u200f{fixed}\u200f")
+    return "\n".join(lines_out)
+
+
+def is_subtitle_rate_limit(lines: list[str]) -> bool:
+    joined = "\n".join(lines).lower()
+    return "unable to download video subtitles" in joined and ("429" in joined or "too many requests" in joined)
+
+
+def remove_file_quietly(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        if path.exists():
+            path.unlink()
+            return True
+    except OSError:
+        return False
+    return False
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
 MAX_DOWNLOAD = "4G"
 TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
@@ -161,15 +210,15 @@ def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | No
     output_dir = ensure_output_dir(str(req.output_dir))
     if req.playlist_items and not re.fullmatch(r"[0-9,\-:\s]+", req.playlist_items):
         raise NazzelError("نطاق قائمة التشغيل لازم يكون أرقامًا مثل 1-10 أو 1,3,5-8.")
-    series = re.sub(r'[<>:"/\\|?*]+', " ", req.episode_series).strip()
+    series = re.sub(r'[<>:"/\\|?*]+', " ", req.episode_series).strip()[:40]
     if series and req.playlist:
         template = f"{series} - الحلقة %(playlist_index)02d [%(id)s].%(ext)s"
     elif series and req.episode_number is not None:
         template = f"{series} - الحلقة {req.episode_number:02d} [%(id)s].%(ext)s"
     elif req.playlist:
-        template = "%(playlist_index)02d - %(title).160B [%(id)s].%(ext)s"
+        template = "%(playlist_index)02d - %(title).70B [%(id)s].%(ext)s"
     else:
-        template = "%(title).180B [%(id)s].%(ext)s"
+        template = "%(title).80B [%(id)s].%(ext)s"
     command = [
         str(yt_dlp),
         "--ignore-config",
@@ -187,7 +236,7 @@ def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | No
     if req.skip_duplicates:
         command += ["--download-archive", str(output_dir / ".nazzel-download-archive.txt")]
     if req.subtitles and req.quality != "صوت MP3 فقط":
-        command += ["--write-subs", "--write-auto-subs", "--sub-langs", "ar.*,en.*", "--convert-subs", "srt"]
+        command += ["--write-subs", "--write-auto-subs", "--sub-langs", "ar,en", "--convert-subs", "srt"]
     if req.thumbnail:
         command += ["--write-thumbnail", "--convert-thumbnails", "jpg"]
     if ffmpeg is not None:
@@ -933,6 +982,11 @@ class NazzelApp:
         self.last_speed: float | None = None
         self.out_seconds = 0.0
         self.paused = False
+        self.paused_at = 0.0
+        self.paused_total = 0.0
+        self.batch_paused_total = 0.0
+        self.subtitle_retried = False
+        self.probe_token = 0
         self.parallel_processes: list = []
         self.item_percents: dict[int, float] = {}
         self.current_encoder = 'libx264'
@@ -966,19 +1020,22 @@ class NazzelApp:
         )
 
         root.title(f"{APP_NAME} {APP_VERSION}")
-        root.geometry("1180x900")
-        root.minsize(1020, 700)
+        screen_w = max(920, root.winfo_screenwidth() - 60)
+        screen_h = max(620, root.winfo_screenheight() - 80)
+        win_w = min(1160, screen_w)
+        win_h = min(760, screen_h)
+        root.geometry(f"{win_w}x{win_h}")
+        root.minsize(min(880, screen_w), min(580, screen_h))
         root.configure(fg_color=self.PAPER)
-        root.grid_columnconfigure(0, weight=1)
-        root.grid_columnconfigure(1, weight=0)
-        root.grid_rowconfigure(0, weight=1)
 
+        # Pack sidebar RIGHT first so wide widgets inside main can never push
+        # it off-screen, and pack header TOP / status BOTTOM so the progress
+        # bar and log box remain visible even on 125%/150% DPI laptops.
         self._build_sidebar(root)
         main = ctk.CTkFrame(root, fg_color=self.PAPER, corner_radius=0)
-        main.grid(row=0, column=0, sticky="nsew")
-        main.grid_columnconfigure(0, weight=1)
-        main.grid_rowconfigure(1, weight=1)
+        main.pack(side="left", fill="both", expand=True)
         self._build_header(main)
+        self._build_status(main)
 
         self.pages = {}
         for name in ("download", "compress", "history"):
@@ -987,13 +1044,11 @@ class NazzelApp:
                 scrollbar_button_color=self.CARD_EDGE,
                 scrollbar_button_hover_color=self.ACCENT_SOFT,
             )
-            page.grid(row=1, column=0, sticky="nsew", padx=(26, 10), pady=(2, 6))
             page.grid_columnconfigure(0, weight=1)
             self.pages[name] = page
         self._build_download_page(self.pages["download"])
         self._build_compress_page(self.pages["compress"])
         self._build_history_page(self.pages["history"])
-        self._build_status(main)
         self.show_page("download")
         self.refresh_tools_label()
         saved = load_queue_state()
@@ -1015,13 +1070,13 @@ class NazzelApp:
 
     def label(self, parent, text, size=13, color=None, weight="normal", anchor="e", **kw):
         return ctk.CTkLabel(
-            parent, text=text, font=self.font(size, weight),
+            parent, text=rtl_text(text), font=self.font(size, weight),
             text_color=color or self.INK, anchor=anchor, justify="right", **kw,
         )
 
     def button(self, parent, text, command, primary=False, width=None, height=44, size=14):
         return ctk.CTkButton(
-            parent, text=text, command=command, height=height,
+            parent, text=rtl_text(text), command=command, height=height,
             width=width or 140, corner_radius=12,
             font=self.font(size, "bold"),
             fg_color=self.ACCENT if primary else self.CARD,
@@ -1075,7 +1130,7 @@ class NazzelApp:
             row, col_from_right = divmod(index, cols)
             col = cols - 1 - col_from_right
             btn = ctk.CTkButton(
-                frame, text=option, height=46, corner_radius=12,
+                frame, text=rtl_text(option), height=44, corner_radius=12,
                 font=self.font(13, "bold"),
                 command=lambda o=option: self._pick_chip(group, variable, o),
             )
@@ -1089,6 +1144,8 @@ class NazzelApp:
     def _pick_chip(self, group, variable, option):
         variable.set(option)
         self._paint_chips(group, option)
+        if group in {"height", "preset"} and self.selected_sources:
+            self._schedule_compress_estimate(self.selected_sources)
 
     def _paint_chips(self, group, selected):
         for option, btn in self._chip_groups.get(group, []):
@@ -1102,22 +1159,23 @@ class NazzelApp:
 
     # ---------- الهيكل ----------
     def _build_sidebar(self, root):
-        side = ctk.CTkFrame(root, fg_color=self.SIDEBAR, corner_radius=0, width=252)
-        side.grid(row=0, column=1, sticky="nsew")
+        side = ctk.CTkFrame(root, fg_color=self.SIDEBAR, corner_radius=0, width=212)
+        side.pack(side="right", fill="y")
+        side.pack_propagate(False)
         side.grid_propagate(False)
         side.grid_columnconfigure(0, weight=1)
         side.grid_rowconfigure(7, weight=1)
 
         mark = ctk.CTkLabel(
-            side, text="↓", width=58, height=58, corner_radius=18,
-            fg_color=self.ACCENT, text_color="#ffffff", font=self.font(30, "bold"),
+            side, text="↓", width=52, height=52, corner_radius=16,
+            fg_color=self.ACCENT, text_color="#ffffff", font=self.font(26, "bold"),
         )
-        mark.grid(row=0, column=0, sticky="e", padx=26, pady=(30, 12))
-        self.label(side, "نزّل", 34, "#ffffff", "bold").grid(
-            row=1, column=0, sticky="e", padx=26)
+        mark.grid(row=0, column=0, sticky="e", padx=20, pady=(22, 8))
+        self.label(side, "نزّل", 30, "#ffffff", "bold").grid(
+            row=1, column=0, sticky="e", padx=20)
         self.label(
-            side, "نزّل واضغط حلقاتك\nعلى جهازك، بلا حساب", 13, "#a8c4bd",
-        ).grid(row=2, column=0, sticky="e", padx=26, pady=(4, 30))
+            side, "نزّل واضغط حلقاتك\nعلى جهازك، بلا حساب", 12, "#a8c4bd",
+        ).grid(row=2, column=0, sticky="e", padx=20, pady=(2, 22))
 
         self.nav_buttons = {}
         for row, (name, text, hint) in enumerate((
@@ -1126,46 +1184,46 @@ class NazzelApp:
             ("history", "السجل", "بحث في العمليات السابقة"),
         ), start=3):
             btn = ctk.CTkButton(
-                side, text=text, height=58, corner_radius=16, anchor="e",
-                font=self.font(17, "bold"),
+                side, text=rtl_text(text), height=50, corner_radius=14, anchor="e",
+                font=self.font(15, "bold"),
                 command=lambda n=name: self.show_page(n),
             )
-            btn.grid(row=row, column=0, sticky="ew", padx=18, pady=(0, 12))
+            btn.grid(row=row, column=0, sticky="ew", padx=14, pady=(0, 10))
             self.nav_buttons[name] = btn
 
-        foot = ctk.CTkFrame(side, fg_color=self.SIDEBAR_2, corner_radius=16)
-        foot.grid(row=8, column=0, sticky="ew", padx=18, pady=(0, 24))
+        foot = ctk.CTkFrame(side, fg_color=self.SIDEBAR_2, corner_radius=14)
+        foot.grid(row=8, column=0, sticky="ew", padx=14, pady=(0, 16))
         self.tools_label = self.label(foot, "", 12, "#cfe3dc", "bold")
-        self.tools_label.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 2))
+        self.tools_label.grid(row=0, column=0, sticky="ew", padx=14, pady=(12, 2))
         self.label(foot, f"الإصدار {APP_VERSION}", 11, "#8fb3aa").grid(
-            row=1, column=0, sticky="e", padx=16, pady=(0, 8))
-        self.update_button = self.button(foot, "فحص التحديث", self.check_update, height=40, size=12)
-        self.update_button.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 14))
+            row=1, column=0, sticky="e", padx=14, pady=(0, 6))
+        self.update_button = self.button(foot, "فحص التحديث", self.check_update, height=38, size=12)
+        self.update_button.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
 
     def _build_header(self, main):
         head = ctk.CTkFrame(main, fg_color="transparent")
-        head.grid(row=0, column=0, sticky="ew", padx=30, pady=(26, 10))
+        head.pack(side="top", fill="x", padx=22, pady=(14, 6))
         head.grid_columnconfigure(0, weight=1)
-        self.page_title = self.label(head, "", 28, weight="bold")
+        self.page_title = self.label(head, "", 24, weight="bold")
         self.page_title.grid(row=0, column=0, sticky="e")
-        self.page_subtitle = self.label(head, "", 13, self.MUTED)
-        self.page_subtitle.grid(row=1, column=0, sticky="e", pady=(3, 0))
+        self.page_subtitle = self.label(head, "", 12, self.MUTED)
+        self.page_subtitle.grid(row=1, column=0, sticky="e", pady=(2, 0))
 
     def show_page(self, name):
         self.page = name
         for page_name, page in self.pages.items():
             if page_name == name:
-                page.grid()
+                page.pack(fill="both", expand=True, padx=(18, 8), pady=(2, 4))
             else:
-                page.grid_remove()
+                page.pack_forget()
         titles = {
             "download": ("تنزيل الروابط", "رابط واحد أو مجموعة كاملة بجودة واحدة، وسيب الباقي على نزّل."),
             "compress": ("ضغط الحلقات", "حلقة أو مجلد كامل أو ضغط تلقائي — الأصل لا يُمس أبدًا."),
             "history": ("السجل", "كل تنزيل وضغط سابق، قابل للبحث."),
         }
         title, subtitle = titles[name]
-        self.page_title.configure(text=title)
-        self.page_subtitle.configure(text=subtitle)
+        self.page_title.configure(text=rtl_text(title))
+        self.page_subtitle.configure(text=rtl_text(subtitle))
         for nav_name, btn in self.nav_buttons.items():
             if nav_name == name:
                 btn.configure(fg_color=self.ACCENT, hover_color=self.ACCENT_HOVER,
@@ -1176,35 +1234,36 @@ class NazzelApp:
 
     def _build_status(self, main):
         card = ctk.CTkFrame(
-            main, fg_color=self.SIDEBAR, corner_radius=20,
+            main, fg_color=self.SIDEBAR, corner_radius=16,
         )
-        card.grid(row=2, column=0, sticky="ew", padx=26, pady=(4, 24))
+        card.pack(side="bottom", fill="x", padx=18, pady=(4, 12))
         card.grid_columnconfigure(0, weight=1)
         top = ctk.CTkFrame(card, fg_color="transparent")
-        top.grid(row=0, column=0, sticky="ew", padx=22, pady=(16, 2))
+        top.grid(row=0, column=0, sticky="ew", padx=18, pady=(10, 2))
         top.grid_columnconfigure(0, weight=1)
-        self.progress_text = self.label(top, "جاهز", 13, "#f0b27a", "bold", anchor="w")
+        self.progress_text = self.label(top, "جاهز", 12, "#f0b27a", "bold", anchor="w")
         self.progress_text.grid(row=0, column=0, sticky="w")
         self.label(top, "الحالة الآن", 12, "#8fb3aa", "bold").grid(row=0, column=1, sticky="e")
         self.status_label = self.label(
-            card, "ابدأ من الخطوة رقم ١ في الأعلى.", 16, "#ffffff", "bold",
-            wraplength=820,
+            card, "ابدأ من الخطوة رقم ١ في الأعلى.", 14, "#ffffff", "bold",
+            wraplength=680,
         )
-        self.status_label.grid(row=1, column=0, sticky="e", padx=22, pady=(0, 10))
+        self.status_label.grid(row=1, column=0, sticky="e", padx=18, pady=(0, 6))
         self.progress = ctk.CTkProgressBar(
-            card, height=12, corner_radius=6, fg_color=self.SIDEBAR_2,
+            card, height=10, corner_radius=5, fg_color=self.SIDEBAR_2,
             progress_color=self.ACCENT, mode="determinate",
         )
         self.progress.set(0)
-        self.progress.grid(row=2, column=0, sticky="ew", padx=22)
+        self.progress.grid(row=2, column=0, sticky="ew", padx=18)
         self.label(card, "السجل والتقرير", 11, "#8fb3aa", "bold").grid(
-            row=3, column=0, sticky="e", padx=22, pady=(12, 4))
+            row=3, column=0, sticky="e", padx=18, pady=(8, 3))
         self.log = ctk.CTkTextbox(
-            card, height=46, corner_radius=12, font=self.font(12),
+            card, height=68, corner_radius=10, font=self.font(11),
             fg_color="#0a262a", text_color="#d7e6e0", border_width=0,
             scrollbar_button_color=self.SIDEBAR_2,
         )
-        self.log.grid(row=4, column=0, sticky="ew", padx=22, pady=(0, 18))
+        self.log.grid(row=4, column=0, sticky="ew", padx=18, pady=(0, 12))
+        self.log._textbox.tag_configure("rtl", justify="right")
         self.log.configure(state="disabled")
 
     # ---------- الصفحات ----------
@@ -1262,7 +1321,7 @@ class NazzelApp:
             (self.skip_dup_var, "تخطي المكرر"), (self.thumbnail_var, "صورة مصغرة"),
             (self.subtitles_var, "ترجمة عربي/إنجليزي"), (self.playlist_var, "قائمة تشغيل كاملة"),
         )):
-            ctk.CTkCheckBox(opts, text=text, variable=var, font=self.font(13, "bold"),
+            ctk.CTkCheckBox(opts, text=rtl_text(text), variable=var, font=self.font(13, "bold"),
                             text_color=self.INK, fg_color=self.ACCENT, hover_color=self.ACCENT_HOVER,
                             border_color=self.CARD_EDGE).grid(row=0, column=col, sticky="e", padx=6)
         grid = ctk.CTkFrame(body, fg_color="transparent"); grid.grid(sticky="ew", pady=(14, 0))
@@ -1331,7 +1390,7 @@ class NazzelApp:
             primary=True, width=210,
         ).grid(row=0, column=3, padx=(10, 0))
         self.recursive_var = tk.BooleanVar(value=False)
-        ctk.CTkCheckBox(body, text="تضمين المجلدات الفرعية والحفاظ على بنيتها في المخرجات",
+        ctk.CTkCheckBox(body, text=rtl_text("تضمين المجلدات الفرعية والحفاظ على بنيتها في المخرجات"),
             variable=self.recursive_var, font=self.font(13, "bold"), text_color=self.INK,
             fg_color=self.ACCENT, hover_color=self.ACCENT_HOVER, border_color=self.CARD_EDGE).grid(sticky="e", pady=(14, 0))
         self.source_var = tk.StringVar()
@@ -1362,7 +1421,7 @@ class NazzelApp:
         self.label(body, "وضع السرعة — «سريع» هو الافتراضي، و«أصغر حجم» أبطأ", 13, weight="bold").grid(sticky="e", pady=(14, 8))
         self.speed_var = tk.StringVar(value="سريع")
         self.chips(body, "speed", list(SPEED_PRESETS), self.speed_var, columns=3)
-        self.label(body, "سبب البطء غالبًا: إعادة ترميز كل إطار. وضع سريع يستخدم كارت الشاشة إن متاح (NVENC/QSV/AMF) أو preset أسرع، بخيوط محسوبة تسيب الجهاز يتنفس.", 12, self.MUTED).grid(sticky="e", pady=(8, 0))
+        self.label(body, "سبب البطء غالبًا: إعادة ترميز كل إطار. وضع سريع يستخدم كارت الشاشة إن متاح (NVENC/QSV/AMF) أو preset أسرع، بخيوط محسوبة تسيب الجهاز يتنفس.", 12, self.MUTED, wraplength=680).grid(sticky="e", pady=(8, 0))
         self.label(body, "حلقات في نفس الوقت (٢ أسرع مع كارت شاشة، و١ أخف على جهاز ضعيف)", 13, weight="bold").grid(sticky="e", pady=(14, 8))
         self.parallel_var = tk.StringVar(value="١")
         self.chips(body, "parallel", ["١", "٢"], self.parallel_var, columns=2)
@@ -1407,7 +1466,7 @@ class NazzelApp:
             page, "٤", "ضغط تلقائي لأي حلقة جديدة",
             "أي فيديو جديد يكتمل ويستقر حجمه يضغط بجودة الخطوة ٢ لمجلد منفصل، دون لمس الأصل.",
         )
-        self.label(body, "المجلد اللي هنرابقه", 13, weight="bold").grid(sticky="e", pady=(0, 8))
+        self.label(body, "المجلد اللي هنراقبه", 13, weight="bold").grid(sticky="e", pady=(0, 8))
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.grid(sticky="ew")
         row.grid_columnconfigure(0, weight=1)
@@ -1449,18 +1508,20 @@ class NazzelApp:
         self.history_query_var = tk.StringVar()
         self.entry(row, self.history_query_var, "ابحث باسم حلقة أو نوع عملية").grid(row=0, column=0, sticky="ew")
         self.button(row, "بحث", self.refresh_history, width=130, height=48).grid(row=0, column=1, padx=(12, 0))
-        self.history_list = ctk.CTkTextbox(body, height=420, corner_radius=12, font=self.font(13),
+        self.history_list = ctk.CTkTextbox(body, height=340, corner_radius=12, font=self.font(13),
             fg_color=self.FIELD, text_color=self.INK, border_width=1, border_color=self.CARD_EDGE)
-        self.history_list.grid(sticky="ew", pady=(16, 0)); self.history_list.configure(state="disabled")
+        self.history_list.grid(sticky="ew", pady=(16, 0))
+        self.history_list._textbox.tag_configure("rtl", justify="right")
+        self.history_list.configure(state="disabled")
         self.refresh_history()
 
     def refresh_history(self):
         records = search_history(self.history_query_var.get() if hasattr(self, "history_query_var") else "")
         self.history_list.configure(state="normal"); self.history_list.delete("1.0", "end")
         if not records:
-            self.history_list.insert("end", "لا توجد عمليات مطابقة بعد.")
+            self.history_list.insert("end", rtl_text("لا توجد عمليات مطابقة بعد."), "rtl")
         for rec in records:
-            self.history_list.insert("end", f"{rec.get('time','')} • {rec.get('kind','')} • {rec.get('title','')} — {rec.get('detail','')}\n")
+            self.history_list.insert("end", rtl_text(f"{rec.get('time','')} • {rec.get('kind','')} • {rec.get('title','')} — {rec.get('detail','')}") + "\n", "rtl")
         self.history_list.configure(state="disabled")
 
     def check_update(self):
@@ -1482,7 +1543,7 @@ class NazzelApp:
         if not items or yt is None:
             messagebox.showinfo(APP_NAME, "الصق روابط صالحة الأول وتأكد أن yt-dlp جاهز.")
             return
-        self.estimate_label.configure(text="جاري فحص الأحجام… الفحص نفسه يستهلك نت بسيط.")
+        self.estimate_label.configure(text=rtl_text("جاري فحص الأحجام… الفحص نفسه يستهلك نت بسيط."))
         quality = self.quality_var.get(); playlist = self.playlist_var.get(); prange = self.playlist_range_var.get().strip()
         def work():
             total = 0; unknown = 0
@@ -1510,7 +1571,7 @@ class NazzelApp:
     def refresh_tools_label(self) -> None:
         yt = "جاهز ✓" if find_tool("yt-dlp") else "ناقص ✗"
         ff = "جاهز ✓" if find_tool("ffmpeg") else "ناقص ✗"
-        self.tools_label.configure(text=f"yt-dlp {yt}\nFFmpeg {ff}")
+        self.tools_label.configure(text=rtl_text(f"yt-dlp {yt}\nFFmpeg {ff}"))
 
     def paste_url(self) -> None:
         try:
@@ -1561,7 +1622,7 @@ class NazzelApp:
             text = f"{valid} رابط جاهز للتنزيل بعد إزالة التكرار"
             if invalid:
                 text += f" • {invalid} رابط غير صالح هيتخطى ويظهر سببه في القائمة"
-        self.url_count_label.configure(text=text)
+        self.url_count_label.configure(text=rtl_text(text))
         if not self.download_active:
             self.download_items = items
             self.refresh_download_list()
@@ -1578,7 +1639,7 @@ class NazzelApp:
         self.download_list.configure(state="normal")
         self.download_list.delete("1.0", "end")
         if not self.download_items:
-            self.download_list.insert("end", "القائمة فاضية — الصق الروابط في الخطوة ١ وهتظهر هنا بحالتها.")
+            self.download_list.insert("end", rtl_text("القائمة فاضية — الصق الروابط في الخطوة ١ وهتظهر هنا بحالتها."))
         for index, item in enumerate(self.download_items, 1):
             detail = ""
             if item.status == "success" and item.output is not None:
@@ -1586,13 +1647,37 @@ class NazzelApp:
             elif item.message and item.status in {"failed", "skipped", "cancelled"}:
                 detail = f" — {item.message}"
             self.download_list.insert(
-                "end", f"{index}. [{labels.get(item.status, item.status)}] {redact_url(item.url)}{detail}\n")
+                "end", rtl_text(f"{index}. [{labels.get(item.status, item.status)}] {redact_url(item.url)}{detail}") + "\n")
         self.download_list.configure(state="disabled")
 
     def choose_dir(self, variable) -> None:
         chosen = filedialog.askdirectory(initialdir=variable.get() or str(Path.home()))
         if chosen:
             variable.set(chosen)
+
+    def _schedule_compress_estimate(self, sources: list[Path]) -> None:
+        self.probe_token += 1
+        token = self.probe_token
+        height_label = self.height_var.get()
+        preset_label = self.preset_var.get()
+        if hasattr(self, "compress_estimate_label"):
+            self.compress_estimate_label.configure(text=rtl_text("جاري حساب الحجم المتوقع في الخلفية…"))
+        def work():
+            ffprobe = find_tool("ffprobe")
+            estimates = []
+            for src in sources:
+                if token != self.probe_token:
+                    return
+                try:
+                    dur = probe_duration_seconds(ffprobe, src)
+                    est = estimate_compress_bytes(src.stat().st_size, dur, height_label, preset_label)
+                    if est:
+                        estimates.append((src.stat().st_size, est))
+                except OSError:
+                    continue
+            if token == self.probe_token:
+                self.events.put(("compress_estimate", (token, estimates)))
+        threading.Thread(target=work, daemon=True).start()
 
     def _set_sources(self, sources: list[Path], description: str) -> None:
         self.selected_sources = sources
@@ -1602,38 +1687,31 @@ class NazzelApp:
         self.source_list.delete("1.0", "end")
         for index, source in enumerate(sources, 1):
             self.source_list.insert(
-                "end", f"{index}. {source.name}  —  {human_size(source.stat().st_size)}\n")
+                "end", rtl_text(f"{index}. {source.name}  —  {human_size(source.stat().st_size)}") + "\n")
         self.source_list.configure(state="disabled")
         if sources:
             duplicates = find_duplicate_files(sources)
             self.selection_info.configure(
-                text=f"تم اختيار {len(sources)} ملف ({description}) • الحجم الكلي {human_size(total)}" + (f" • تنبيه: {len(duplicates)} مكرر بالاسم والحجم" if duplicates else ""),
+                text=rtl_text(f"تم اختيار {len(sources)} ملف ({description}) • الحجم الكلي {human_size(total)}" + (f" • تنبيه: {len(duplicates)} مكرر بالاسم والحجم" if duplicates else "")),
                 text_color=self.TEAL,
             )
             self.compress_button.configure(
-                text=f"ابدأ ضغط {len(sources)} ملف" if len(sources) > 1 else "ابدأ ضغط الملف"
+                text=rtl_text(f"ابدأ ضغط {len(sources)} ملف" if len(sources) > 1 else "ابدأ ضغط الملف")
             )
             self.set_status(
                 f"اخترت {len(sources)} ملف. دلوقتي اختر الجودة في الخطوة ٢ ومكان الحفظ في الخطوة ٣.",
                 "info",
             )
-            ffprobe = find_tool("ffprobe")
-            estimates = []
-            for src in sources:
-                dur = probe_duration_seconds(ffprobe, src)
-                est = estimate_compress_bytes(src.stat().st_size, dur, self.height_var.get(), self.preset_var.get())
-                if est:
-                    estimates.append((src.stat().st_size, est))
-            if estimates and hasattr(self, "compress_estimate_label"):
-                before = sum(a for a, _ in estimates); after = sum(b for _, b in estimates)
-                self.compress_estimate_label.configure(
-                    text=f"تقدير قبل البدء: {human_size(before)} ← حوالي {human_size(after)}. " + saving_warning(before, after))
+            self._schedule_compress_estimate(sources)
         else:
+            self.probe_token += 1
             self.selection_info.configure(
-                text="لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",
+                text=rtl_text("لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد."),
                 text_color=self.TEAL,
             )
-            self.compress_button.configure(text="ابدأ الضغط")
+            if hasattr(self, "compress_estimate_label"):
+                self.compress_estimate_label.configure(text="")
+            self.compress_button.configure(text=rtl_text("ابدأ الضغط"))
 
     def choose_video(self) -> None:
         chosen = filedialog.askopenfilename(
@@ -1677,7 +1755,7 @@ class NazzelApp:
             "error": "#ffb4a2",
             "working": "#f0b27a",
         }
-        self.status_label.configure(text=message, text_color=colors.get(kind, "#ffffff"))
+        self.status_label.configure(text=rtl_text(message), text_color=colors.get(kind, "#ffffff"))
 
     def _set_progress(self, percent: float | None) -> None:
         self.progress.stop()
@@ -1706,7 +1784,7 @@ class NazzelApp:
         if not clean:
             return
         self.log.configure(state="normal")
-        self.log.insert("end", clean + "\n")
+        self.log.insert("end", rtl_text(clean) + "\n", "rtl")
         lines = int(self.log.index("end-1c").split(".")[0])
         if lines > 300:
             self.log.delete("1.0", f"{lines - 300}.0")
@@ -1730,12 +1808,6 @@ class NazzelApp:
             self.set_status(str(exc), "error")
             messagebox.showerror(APP_NAME, str(exc))
             return
-        save_queue_state({"urls": self.urls_box.get("1.0", "end").strip(),
-                          "sources": [str(x) for x in self.selected_sources]})
-        self.download_items = items
-        self.download_index = 0
-        self.download_active = True
-        self.download_quality = self.quality_var.get()
         budget_text = self.budget_var.get().strip()
         if budget_text:
             try: budget = float(budget_text)
@@ -1743,6 +1815,13 @@ class NazzelApp:
             if budget and self.estimated_total and self.estimated_total > budget * 1024 * 1024:
                 if not messagebox.askyesno(APP_NAME, budget_status(self.estimated_total, budget, self.estimated_unknown) + "\nتكمل رغم التجاوز؟"):
                     return
+        save_queue_state({"urls": self.urls_box.get("1.0", "end").strip(),
+                          "sources": [str(x) for x in self.selected_sources]})
+        self.download_items = items
+        self.download_index = 0
+        self.download_active = True
+        self.download_quality = self.quality_var.get()
+        self.subtitle_retried = False
         self.download_yt_dlp = yt_dlp
         self.download_output_dir = output_dir
         self.cancelled = False
@@ -1969,9 +2048,11 @@ class NazzelApp:
             self.batch_ffmpeg = ffmpeg
             self.batch_preset = self.preset_var.get()
             self.batch_speed = self.speed_var.get()
-            self.current_encoder = (detect_hardware_encoder(ffmpeg) or "libx264") if self.batch_speed != "أصغر حجم" else "libx264"
-            self.hardware_tried = self.current_encoder != "libx264"
+            self.current_encoder = "libx264"
+            self.hardware_tried = False
             self.batch_started = time.monotonic()
+            self.batch_paused_total = 0.0
+            self.paused_total = 0.0
             self.batch_height = self.height_var.get()
             self.batch_target = target
             self.cancelled = False
@@ -1982,7 +2063,20 @@ class NazzelApp:
             return
         self.set_running(True)
         self._set_progress(0)
-        self.progress_text.configure(text=f"٠ من {len(self.batch_items)}")
+        self.progress_text.configure(text=rtl_text(f"٠ من {len(self.batch_items)}"))
+        if self.batch_speed != "أصغر حجم" and str(ffmpeg) not in _HARDWARE_CACHE:
+            self.set_status("جاري فحص كارت الشاشة (NVENC/QSV/AMF) في الخلفية…", "working")
+            def probe_and_begin():
+                enc = detect_hardware_encoder(ffmpeg) or "libx264"
+                self.events.put(("encoder_ready", enc))
+            threading.Thread(target=probe_and_begin, daemon=True).start()
+            return
+        if self.batch_speed != "أصغر حجم":
+            self.current_encoder = _HARDWARE_CACHE.get(str(ffmpeg)) or "libx264"
+            self.hardware_tried = self.current_encoder != "libx264"
+        self._begin_compress_after_probe()
+
+    def _begin_compress_after_probe(self) -> None:
         self.log_line(
             f"بدأ ضغط مجموعة: {len(self.batch_items)} ملف، جودة {self.batch_preset}، سرعة {self.batch_speed}، مشفر {self.current_encoder}، "
             f"دقة {self.batch_height}. الأصول لن تُمس."
@@ -2009,9 +2103,10 @@ class NazzelApp:
                     preset=self.batch_preset, max_height_label=self.batch_height,
                     target_mb=self.batch_target, speed=self.batch_speed, encoder=self.current_encoder)
                 command, _ = build_compress_command(request, self.batch_ffmpeg, duration, planned_output=item.output)
+                t_start = time.monotonic()
                 proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding="utf-8", errors="replace",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                    creationflags=ffmpeg_creationflags())
                 self.parallel_processes.append(proc)
                 assert proc.stdout is not None
                 for line in proc.stdout:
@@ -2021,7 +2116,7 @@ class NazzelApp:
                             self.item_percents[index] = pct
                             done = sum(1 for i in self.batch_items if i.status in {"success","failed","skipped","cancelled"})
                             overall = (done + sum(self.item_percents.values())/100) / len(self.batch_items) * 100
-                            elapsed = time.monotonic() - self.batch_started
+                            elapsed = max(0.0, time.monotonic() - self.batch_started - self.batch_paused_total)
                             eta = elapsed * (100-overall)/overall if overall > 2 else None
                             self.events.put(("parallel_progress", (overall, elapsed, eta)))
                         except (ValueError, ZeroDivisionError):
@@ -2029,26 +2124,26 @@ class NazzelApp:
                     elif line.startswith("speed="):
                         self.last_speed = parse_ffmpeg_speed(line)
                 code = proc.wait()
+                item.elapsed_seconds = time.monotonic() - t_start
+                item.quality_label = f"{self.batch_preset}/{self.batch_height}/{self.batch_speed}/{self.current_encoder}"
                 if self.cancelled:
                     item.status = "cancelled"; item.message = "اتلغى بطلبك"
-                    try:
-                        if item.output.exists(): item.output.unlink()
-                    except OSError: pass
+                    remove_file_quietly(item.output)
                 elif code == 0 and item.output.exists() and item.output.stat().st_size > 0:
                     item.status = "success"; item.output_size = item.output.stat().st_size; item.message = "تم"
                 elif self.current_encoder != "libx264":
                     # hardware fallback once, software veryfast
-                    try:
-                        if item.output.exists(): item.output.unlink()
-                    except OSError: pass
+                    remove_file_quietly(item.output)
                     request = CompressRequest(source=item.source, output_dir=item.output.parent,
                         preset=self.batch_preset, max_height_label=self.batch_height,
                         target_mb=self.batch_target, speed="سريع", encoder="libx264")
                     command, _ = build_compress_command(request, self.batch_ffmpeg, duration, planned_output=item.output)
                     proc2 = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                        creationflags=ffmpeg_creationflags())
                     self.parallel_processes.append(proc2)
                     code2 = proc2.wait()
+                    item.elapsed_seconds = time.monotonic() - t_start
+                    item.quality_label = f"{self.batch_preset}/{self.batch_height}/سريع/libx264"
                     if code2 == 0 and item.output.exists() and item.output.stat().st_size > 0:
                         item.status = "success"; item.output_size = item.output.stat().st_size; item.message = "تم بمعالج بعد فشل كارت الشاشة"
                     else:
@@ -2145,6 +2240,7 @@ class NazzelApp:
                 continue
             self.current_output = output
             self.compress_started = time.monotonic()
+            self.paused_total = 0.0
             self.source_size = item.source_size
             self.compress_duration = duration
             total = len(self.batch_items)
@@ -2187,7 +2283,7 @@ class NazzelApp:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                creationflags=ffmpeg_creationflags() if kind == "compress" else getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             assert self.process.stdout is not None
             for line in self.process.stdout:
@@ -2217,6 +2313,16 @@ class NazzelApp:
                     self.set_status(f"ضغط متوازي ٢: {overall:.0f}% • منقضي {elapsed/60:.1f} دقيقة • {format_eta(eta)}{speed_text}", "working")
                 elif event == "parallel_done":
                     self._finish_batch()
+                elif event == "encoder_ready":
+                    self.current_encoder = str(payload)
+                    self.hardware_tried = self.current_encoder != "libx264"
+                    self._begin_compress_after_probe()
+                elif event == "compress_estimate":
+                    token, estimates = payload
+                    if token == self.probe_token and estimates and hasattr(self, "compress_estimate_label"):
+                        before = sum(a for a, _ in estimates); after = sum(b for _, b in estimates)
+                        self.compress_estimate_label.configure(
+                            text=rtl_text(f"تقدير قبل البدء: {human_size(before)} ← حوالي {human_size(after)}. " + saving_warning(before, after)))
                 elif event == "estimate":
                     total, unknown = payload
                     self.estimated_total = total; self.estimated_unknown = unknown
@@ -2299,10 +2405,10 @@ class NazzelApp:
                     self.progress_text.configure(
                         text=f"ملف {self.batch_index + 1} من {total} • الإجمالي {overall:.0f}%"
                     )
-                    elapsed = time.monotonic() - self.compress_started if self.compress_started else 0
+                    elapsed = max(0.0, (time.monotonic() - self.compress_started - self.paused_total) if self.compress_started else 0)
                     eta = (elapsed * (100 - percent) / percent) if percent > 2 and elapsed > 0 else None
                     speed_text = f" • سرعة {self.last_speed:.2f}x" if self.last_speed else ""
-                    total_elapsed = time.monotonic() - self.batch_started if self.batch_started else elapsed
+                    total_elapsed = max(0.0, (time.monotonic() - self.batch_started - self.batch_paused_total) if self.batch_started else elapsed)
                     self.set_status(
                         f"جاري ضغط ملف {self.batch_index + 1} من {total}: "
                         f"{item.source.name if item else ''} — {percent:.0f}% • منقضي {format_eta(elapsed).replace('متبقي حوالي ','')} • {format_eta(eta)}{speed_text} • وضع {self.batch_speed} ({self.current_encoder}) • إجمالي منقضي {total_elapsed/60:.1f} دقيقة",
@@ -2323,6 +2429,8 @@ class NazzelApp:
             if was_cancelled:
                 item.status = "cancelled"
                 item.message = "اتلغى بطلبك"
+                if remove_file_quietly(item.output):
+                    self.log_line(f"اتمسح الملف الجزئي: {item.output.name}")
                 for remaining in self.batch_items[self.batch_index + 1:]:
                     if remaining.status == "pending":
                         remaining.status = "skipped"
@@ -2388,10 +2496,34 @@ class NazzelApp:
                     f"نجح [{self.download_index + 1}/{len(self.download_items)}] "
                     f"{saved.name} ({human_size(item.output_size)})"
                 )
+            elif is_subtitle_rate_limit(self.download_lines) and self.subtitles_var.get() and not self.subtitle_retried:
+                self.subtitle_retried = True
+                self.log_line("اتخطينا الترجمة بسبب حظر مؤقت 429 من الموقع، وبنكمّل تنزيل الفيديو وحده…")
+                try:
+                    assert self.download_yt_dlp is not None
+                    assert self.download_output_dir is not None
+                    try: start_no = max(1, int(self.episode_start_var.get() or "1"))
+                    except ValueError: start_no = 1
+                    retry_req = DownloadRequest(
+                        url=item.url, output_dir=self.download_output_dir, quality=self.download_quality,
+                        playlist=self.playlist_var.get(), playlist_items=self.playlist_range_var.get().strip(),
+                        subtitles=False, thumbnail=self.thumbnail_var.get(),
+                        skip_duplicates=self.skip_dup_var.get(), episode_series=self.series_var.get().strip(),
+                        episode_number=start_no + self.download_index,
+                    )
+                    retry_cmd = build_download_command(retry_req, self.download_yt_dlp, find_tool("ffmpeg"))
+                    self.download_lines = []
+                    self.run_command(retry_cmd, "download", f"إعادة تنزيل رابط {self.download_index + 1} من غير ترجمة")
+                    return
+                except Exception as exc:
+                    item.status = "failed"
+                    item.message = f"فشل بعد تخطي الترجمة: {exc}"
+                    self.log_line(f"فشل وتخطيناه: {redact_url(item.url)} — {item.message}")
             else:
                 item.status = "failed"
                 item.message = message
                 self.log_line(f"فشل وتخطيناه: {redact_url(item.url)} — {message}")
+            self.subtitle_retried = False
             self.download_index += 1
             self.refresh_download_list()
             self._start_next_download_item()
@@ -2453,6 +2585,14 @@ class NazzelApp:
             self.set_status("تعذر الإيقاف المؤقت على هذا الجهاز؛ الإلغاء متاح.", "error")
             return
         self.paused = target
+        now = time.monotonic()
+        if target:
+            self.paused_at = now
+        elif self.paused_at:
+            delta = now - self.paused_at
+            self.paused_total += delta
+            self.batch_paused_total += delta
+            self.paused_at = 0.0
         self.set_status("اتوقفت مؤقتًا — اضغط «استكمال» لما تجهز. الملف الجزئي محفوظ مكانه." if target else "استكملنا الشغل.", "info")
         self.set_running(True)
 
