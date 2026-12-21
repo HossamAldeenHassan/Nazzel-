@@ -326,21 +326,61 @@ def build_compress_command(
         command += ["-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k",
                     "-bufsize", f"{video_kbps * 2}k"]
     elif encoder == "h264_nvenc":
-        command += ["-rc", "vbr", "-cq", str(CRF_PRESETS[req.preset]), "-b:v", "0"]
+        cap = planned_video_kbps(source.stat().st_size, duration_seconds, req.max_height_label, req.preset)
+        command += ["-rc", "vbr", "-cq", str(CRF_PRESETS[req.preset]), "-b:v", f"{cap}k",
+                    "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
     elif encoder == "h264_qsv":
         command += ["-global_quality", str(CRF_PRESETS[req.preset])]
     elif encoder == "h264_amf":
         command += ["-rc", "cqp", "-qp_i", str(CRF_PRESETS[req.preset]),
                     "-qp_p", str(CRF_PRESETS[req.preset])]
     else:
-        command += ["-crf", str(CRF_PRESETS[req.preset])]
+        cap = planned_video_kbps(source.stat().st_size, duration_seconds, req.max_height_label, req.preset)
+        command += ["-crf", str(CRF_PRESETS[req.preset]),
+                    "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
 
     command += [
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+        "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
         "-progress", "pipe:1", "-nostats", "--", str(output),
     ]
     return command, output
 
+
+RESOLUTION_BITRATE_KBPS = {360: 650, 480: 1000, 720: 2000, 1080: 4000}
+
+def planned_video_kbps(source_bytes: int, duration: float | None, max_height_label: str, preset: str) -> int | None:
+    """Cap output bitrate by resolution AND source efficiency.
+
+    CRF alone on an already-efficient 155MB episode can re-encode at a
+    similar bitrate (155 -> 134MB, barely saving). The cap forces a real
+    saving: at most the resolution budget, and at most a fraction of the
+    source bitrate depending on preset."""
+    cap = RESOLUTION_BITRATE_KBPS.get(HEIGHT_PRESETS.get(max_height_label) or 720, 2000)
+    factor = {"جودة عالية": 0.8, "متوازن": 0.6, "حجم أصغر": 0.45, "أصغر حجم": 0.35}.get(preset, 0.6)
+    if duration and duration > 0 and source_bytes > 0:
+        source_kbps = source_bytes * 8 / duration / 1000
+        cap = min(cap, int(source_kbps * factor))
+    return max(150, int(cap))
+
+
+def estimate_compress_bytes(source_bytes: int, duration: float | None, max_height_label: str, preset: str) -> int | None:
+    if not duration or duration <= 0:
+        return None
+    kbps = planned_video_kbps(source_bytes, duration, max_height_label, preset)
+    if kbps is None:
+        return None
+    audio = 64 if kbps < 400 else 96 if kbps < 800 else 128
+    return int((kbps + audio) * 1000 / 8 * duration)
+
+
+def saving_warning(source_bytes: int, estimated: int | None) -> str:
+    if not estimated or source_bytes <= 0:
+        return ""
+    saving = 100 - estimated * 100 / source_bytes
+    if saving < 20:
+        return (f"تنبيه: التوفير المتوقع ضعيف ({saving:.0f}% فقط) لأن الملف مضغوط أصلًا بكفاءة. "
+                "جرّب 360p أو حجمًا مستهدفًا أصغر أو وضع «أصغر حجم».")
+    return f"التوفير المتوقع حوالي {saving:.0f}%."
 
 def human_size(size: int) -> str:
     value = float(size)
@@ -1309,6 +1349,8 @@ class NazzelApp:
         )
         self.source_list.grid(sticky="ew")
         self.source_list.configure(state="disabled")
+        self.compress_estimate_label = self.label(body, "", 12, self.TEAL, "bold")
+        self.compress_estimate_label.grid(sticky="e", pady=(10, 0))
 
         body = self.card(
             page, "٢", "اختر جودة واحدة لكل الحلقات",
@@ -1575,6 +1617,17 @@ class NazzelApp:
                 f"اخترت {len(sources)} ملف. دلوقتي اختر الجودة في الخطوة ٢ ومكان الحفظ في الخطوة ٣.",
                 "info",
             )
+            ffprobe = find_tool("ffprobe")
+            estimates = []
+            for src in sources:
+                dur = probe_duration_seconds(ffprobe, src)
+                est = estimate_compress_bytes(src.stat().st_size, dur, self.height_var.get(), self.preset_var.get())
+                if est:
+                    estimates.append((src.stat().st_size, est))
+            if estimates and hasattr(self, "compress_estimate_label"):
+                before = sum(a for a, _ in estimates); after = sum(b for _, b in estimates)
+                self.compress_estimate_label.configure(
+                    text=f"تقدير قبل البدء: {human_size(before)} ← حوالي {human_size(after)}. " + saving_warning(before, after))
         else:
             self.selection_info.configure(
                 text="لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",

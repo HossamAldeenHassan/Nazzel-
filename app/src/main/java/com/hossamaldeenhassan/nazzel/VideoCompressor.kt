@@ -281,13 +281,19 @@ object VideoCompressor {
             val sourceTotalBitrate = sourceBytes * 8.0 * 1000.0 / info.durationMs
             val sourceVideoBitrate = max(80_000.0, sourceTotalBitrate - options.preset.audioKbps * 1000.0)
             val capFactor = when (options.preset) {
-                CompressPreset.HIGH -> 1.0
-                CompressPreset.BALANCED -> 0.85
-                CompressPreset.SMALL -> 0.65
+                CompressPreset.HIGH -> 0.7
+                CompressPreset.BALANCED -> 0.55
+                CompressPreset.SMALL -> 0.4
             }
             bitrate = min(bitrate, (sourceVideoBitrate * capFactor).toInt())
         }
-        return bitrate.coerceIn(80_000, 20_000_000)
+        val resolutionCap = when {
+            options.maxHeight in 1..360 -> 650_000
+            options.maxHeight in 361..480 -> 1_000_000
+            options.maxHeight in 481..720 -> 2_000_000
+            else -> 4_000_000
+        }
+        return min(bitrate, resolutionCap).coerceIn(80_000, 20_000_000)
     }
 
     @OptIn(UnstableApi::class)
