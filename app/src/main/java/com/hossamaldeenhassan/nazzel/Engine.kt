@@ -10,7 +10,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -26,6 +29,8 @@ data class MediaInfo(val title: String, val uploader: String, val durationSec: I
 class NazzelError(val msgRes: Int, val detail: String) : Exception(detail)
 
 data class Playable(val uri: Uri, val name: String, val sizeBytes: Long, val isVideo: Boolean)
+
+data class DownloadOutcome(val name: String, val uri: Uri, val sizeBytes: Long)
 
 object Engine {
     const val FOLDER = "Nazzel"
@@ -300,8 +305,9 @@ object Engine {
         ctx: Context,
         rawUrl: String,
         q: Quality,
+        displayNameBase: String? = null,
         onStage: (Int) -> Unit
-    ): Pair<String, Uri> = withContext(Dispatchers.IO) {
+    ): DownloadOutcome = withContext(Dispatchers.IO) {
         val url = validateUrl(rawUrl)
         ensureInit(ctx, updateToolForNetwork = true)
         // Internal cache only: partial downloads are not exposed through
@@ -335,11 +341,17 @@ object Engine {
                 }
                 onStage(pct.coerceIn(0, 100))
             }
+        } catch (e: CancellationException) {
+            runCatching { work.deleteRecursively() }
+            throw e
         } catch (t: Throwable) {
             AppLog.error("DL", "execute failed", t)
             throw mapError(t)
         }
         try {
+            // If the user skipped/cancelled while yt-dlp was blocking, do
+            // not publish the file as if the item had succeeded.
+            currentCoroutineContext().ensureActive()
             val allowedExt = setOf("mp4", "m4v", "webm", "mkv", "3gp", "mp3", "m4a", "opus", "ogg", "oga", "wav", "flac")
             val produced = work.listFiles()
                 ?.filter {
@@ -351,8 +363,17 @@ object Engine {
                 throw NazzelError(R.string.err_no_file, "no media file produced")
             }
             AppLog.add("DL", "produced bytes=" + produced.length())
-            val uri = publish(ctx, produced, q.audioOnly)
-            produced.nameWithoutExtension to uri
+            // Optional organised episode naming: the base is sanitised here
+            // again, and the real produced extension is always kept.
+            val wantedName = displayNameBase?.takeIf { it.isNotBlank() }?.let {
+                sanitizeFileBase(it) + "." + produced.extension.lowercase()
+            }
+            val uri = publish(ctx, produced, q.audioOnly, displayName = wantedName)
+            DownloadOutcome(
+                wantedName?.substringBeforeLast('.') ?: produced.nameWithoutExtension,
+                uri,
+                produced.length()
+            )
         } finally {
             runCatching { work.deleteRecursively() }
         }

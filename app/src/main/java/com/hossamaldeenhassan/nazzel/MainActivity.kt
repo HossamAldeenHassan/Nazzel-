@@ -10,11 +10,26 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -110,24 +125,24 @@ class MainActivity : ComponentActivity() {
         val root = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(48, 64, 48, 48)
-            setBackgroundColor(0xFF0F1014.toInt())
+            setBackgroundColor(0xFFF6F1E7.toInt())
         }
         root.addView(android.widget.TextView(this).apply {
             text = "نزّل وقف في المرة اللي فاتت"
             textSize = 22f
-            setTextColor(0xFFECEEF3.toInt())
+            setTextColor(0xFF17333A.toInt())
         })
         root.addView(android.widget.TextView(this).apply {
             text = "انسخ سبب الوقوف وابعه، أو امسحه وحاول تفتح التطبيق."
             textSize = 16f
-            setTextColor(0xFFB9BECB.toInt())
+            setTextColor(0xFF6D7A74.toInt())
             setPadding(0, 24, 0, 24)
         })
         val scroll = android.widget.ScrollView(this)
         scroll.addView(android.widget.TextView(this).apply {
             text = crash
             textSize = 12f
-            setTextColor(0xFFECEEF3.toInt())
+            setTextColor(0xFF17333A.toInt())
             setTextIsSelectable(true)
         })
         root.addView(scroll, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
@@ -154,12 +169,18 @@ private fun AppRoot(pendingUrlFlow: MutableStateFlow<String?>) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     if (tab !in 0..3) tab = 0
     var showLog by rememberSaveable { mutableStateOf(false) }
+    var showHistory by rememberSaveable { mutableStateOf(false) }
     val pendingUrl by pendingUrlFlow.collectAsState()
 
     BackHandler(enabled = showLog) { showLog = false }
+    BackHandler(enabled = showHistory) { showHistory = false }
 
     if (showLog) {
         LogScreen(onBack = { showLog = false })
+        return
+    }
+    if (showHistory) {
+        HistoryScreen(onBack = { showHistory = false })
         return
     }
 
@@ -177,14 +198,58 @@ private fun AppRoot(pendingUrlFlow: MutableStateFlow<String?>) {
     )
 
     Scaffold(
+        containerColor = NazzelColors.Paper,
+        topBar = {
+            Row(
+                Modifier.fillMaxWidth().background(NazzelColors.Petrol)
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    Modifier.size(42.dp).clip(CircleShape)
+                        .background(NazzelColors.Copper),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        "ن", color = Color.White,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        stringResource(R.string.app_name), color = Color.White,
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        stringResource(R.string.app_tagline),
+                        color = NazzelColors.OnPetrolMuted,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                Text(
+                    BuildConfig.VERSION_NAME, color = NazzelColors.OnPetrolMuted,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+        },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(containerColor = NazzelColors.Card) {
                 labels.forEachIndexed { i, res ->
                     NavigationBarItem(
                         selected = tab == i,
                         onClick = { tab = i },
                         icon = { Icon(painterResource(icons[i]), contentDescription = stringResource(res)) },
-                        label = { Text(stringResource(res)) }
+                        label = { Text(stringResource(res)) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = NazzelColors.Copper,
+                            selectedTextColor = NazzelColors.Copper,
+                            indicatorColor = NazzelColors.CopperSoft,
+                            unselectedIconColor = NazzelColors.Muted,
+                            unselectedTextColor = NazzelColors.Muted
+                        )
                     )
                 }
             }
@@ -198,8 +263,8 @@ private fun AppRoot(pendingUrlFlow: MutableStateFlow<String?>) {
                     onOpenLog = { showLog = true }
                 )
                 1 -> PlayerScreen(onOpenLog = { showLog = true })
-                2 -> ToolsScreen()
-                else -> SettingsScreen(onOpenLog = { showLog = true })
+                2 -> ToolsScreen(onOpenHistory = { showHistory = true })
+                else -> SettingsScreen(onOpenLog = { showLog = true }, onOpenHistory = { showHistory = true })
             }
         }
     }

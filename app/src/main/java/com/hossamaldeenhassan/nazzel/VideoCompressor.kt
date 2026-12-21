@@ -158,17 +158,19 @@ object VideoCompressor {
         try {
             val ext = info.name.substringAfterLast('.', "").lowercase()
                 .takeIf { it in allowedExtensions } ?: "mp4"
-            val input = File(work, "input.$ext")
             val output = File(work, "output.mp4")
-            checkInside(work, input)
             checkInside(work, output)
-
+            // Fast path: feed the picked content:// URI straight to
+            // MediaCodec instead of copying a 150MB episode into cache
+            // first. Copying was pure delay and storage churn; the
+            // original is only read, never modified.
             onProgress(1)
-            copyInput(ctx, uri, input) { copied ->
-                val total = info.sizeBytes
-                if (total > 0) onProgress(1 + (copied * 4L / total).toInt().coerceIn(0, 4))
+            val before = if (info.sizeBytes > 0) info.sizeBytes else {
+                val input = File(work, "input.$ext")
+                checkInside(work, input)
+                copyInput(ctx, uri, input) { }
+                input.length()
             }
-            val before = input.length()
             if (before <= 0L) throw NazzelError(R.string.err_compress_input, "empty input")
             if (before > MAX_INPUT_BYTES) {
                 throw NazzelError(R.string.err_compress_too_large, "input over 4 GB")
@@ -196,11 +198,11 @@ object VideoCompressor {
             AppLog.add(
                 "COMPRESS",
                 "start bytes=$before preset=${options.preset} height=${options.maxHeight} " +
-                    "target=${targetBytes ?: 0} encoder=MediaCodec/H.264 " +
+                    "target=${targetBytes ?: 0} encoder=MediaCodec/H.264 hardware directUri=true " +
                     "videoBitrate=$videoBitrate audioKbps=$audioKbps"
             )
             try {
-                runTransformer(ctx, input, output, info, options, videoBitrate, audioKbps, safeFallback = false) { pct ->
+                runTransformer(ctx, uri, output, info, options, videoBitrate, audioKbps, safeFallback = false) { pct ->
                     onProgress(5 + pct * 90 / 100)
                 }
             } catch (first: NazzelError) {
@@ -211,7 +213,7 @@ object VideoCompressor {
                 AppLog.add("COMPRESS", "retrying with safe encoder settings")
                 runCatching { output.delete() }
                 try {
-                    runTransformer(ctx, input, output, info, options, videoBitrate, audioKbps, safeFallback = true) { pct ->
+                    runTransformer(ctx, uri, output, info, options, videoBitrate, audioKbps, safeFallback = true) { pct ->
                         onProgress(5 + pct * 90 / 100)
                     }
                 } catch (second: NazzelError) {
@@ -291,7 +293,7 @@ object VideoCompressor {
     @OptIn(UnstableApi::class)
     private suspend fun runTransformer(
         ctx: Context,
-        input: File,
+        input: Uri,
         output: File,
         info: VideoProbe,
         options: CompressOptions,
@@ -360,7 +362,7 @@ object VideoCompressor {
                 transformer = built
                 val (outputWidth, outputHeight) = outputSize(info, options, align16 = safeFallback)
                 val itemBuilder = EditedMediaItem.Builder(
-                    MediaItem.fromUri(Uri.fromFile(input))
+                    MediaItem.fromUri(input)
                 )
                 // Presentation also forces a real transcode at the chosen
                 // bitrate instead of a same-codec transmux.
@@ -372,6 +374,11 @@ object VideoCompressor {
                     Presentation.createForHeight(outputHeight)
                 }
                 itemBuilder.setEffects(Effects(emptyList(), listOf(presentation)))
+                // Cap at 30fps in fast/balanced modes: 60fps sources are
+                // the main reason a 480p transcode crawls on phones.
+                if (options.preset != CompressPreset.SMALL) {
+                    runCatching { itemBuilder.setFrameRate(30) }
+                }
                 built.start(itemBuilder.build(), output.absolutePath)
                 val holder = ProgressHolder()
                 progressRunnable = object : Runnable {

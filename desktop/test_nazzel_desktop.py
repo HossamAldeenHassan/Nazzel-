@@ -243,6 +243,45 @@ class ValidationTests(unittest.TestCase):
         self.assertIn("فشل وتخطيناه: two.mp4", report)
         self.assertIn("الأصول لم تُحذف", report)
 
+    def test_playlist_subtitles_thumbnail_and_episode_naming(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            req = app.DownloadRequest("https://example.com/list", Path(tmp), "حتى 360p",
+                playlist=True, playlist_items="1-10", subtitles=True, thumbnail=True,
+                episode_series="مسلسلي", episode_number=4)
+            cmd = app.build_download_command(req, Path("yt-dlp"), Path("ffmpeg"))
+            self.assertIn("--yes-playlist", cmd); self.assertIn("--playlist-items", cmd)
+            self.assertIn("--write-subs", cmd); self.assertIn("--write-thumbnail", cmd)
+            self.assertIn("--download-archive", cmd)
+            self.assertTrue(any("الحلقة" in part for part in cmd))
+            with self.assertRaises(app.NazzelError):
+                app.build_download_command(app.DownloadRequest(
+                    "https://example.com/list", Path(tmp), "حتى 360p",
+                    playlist=True, playlist_items="1; rm"), Path("yt-dlp"), None)
+
+    def test_estimate_budget_update_history_duplicates(self):
+        self.assertEqual(app.estimate_info_size({"filesize_approx": 1234}), 1234)
+        self.assertEqual(app.estimate_info_size({"entries": [{"filesize": 100}, {"filesize": 200}]}), 300)
+        self.assertIn("يتجاوز", app.budget_status(600*1024*1024, 500))
+        self.assertIn("داخل", app.budget_status(100*1024*1024, 500))
+        latest = app.latest_desktop_release([
+            {"tag_name": "desktop-v0.1.4"}, {"tag_name": "v0.2.0"}, {"tag_name": "desktop-v0.1.5"}])
+        self.assertEqual(latest["tag_name"], "desktop-v0.1.5")
+        with tempfile.TemporaryDirectory() as tmp:
+            a = Path(tmp)/"ep.mp4"; b = Path(tmp)/"ep.mp4"
+            a.write_bytes(b"1234")
+            self.assertEqual(app.find_duplicate_files([a, a]), [a])
+
+    def test_speed_presets_and_eta(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)/"ep.mp4"; src.write_bytes(b"x")
+            for speed, preset in (("سريع", "veryfast"), ("متوازن", "fast"), ("أصغر حجم", "medium")):
+                cmd, _ = app.build_compress_command(
+                    app.CompressRequest(src, Path(tmp), "متوازن", "حتى 480p", speed=speed),
+                    Path("ffmpeg"), 60)
+                self.assertIn(preset, cmd)
+        self.assertIn("دقيقة", app.format_eta(125))
+        self.assertEqual(app.parse_ffmpeg_speed("speed=2.5x"), 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

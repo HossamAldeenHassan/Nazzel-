@@ -18,6 +18,8 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -45,6 +47,7 @@ fun PlayerScreen(onOpenLog: () -> Unit) {
     val ctx = LocalContext.current
     var files by remember { mutableStateOf<List<Playable>>(emptyList()) }
     var current by remember { mutableStateOf<Playable?>(null) }
+    var query by remember { mutableStateOf("") }
 
     fun reload() {
         files = Engine.listPlayables(ctx)
@@ -75,25 +78,36 @@ fun PlayerScreen(onOpenLog: () -> Unit) {
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(stringResource(R.string.player_title), style = MaterialTheme.typography.titleLarge)
+                    Text(stringResource(R.string.player_title), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold, color = NazzelColors.Petrol)
                     OutlinedButton(onClick = { reload() }) {
                         Text(stringResource(R.string.action_refresh))
                     }
                 }
+            }
+            item {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    label = { Text(stringResource(R.string.player_search_hint)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
             if (files.isEmpty()) {
                 item {
                     Text(
                         stringResource(R.string.player_empty),
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = NazzelColors.Muted
                     )
                 }
             }
-            items(files) { f ->
+            items(files.filter { query.isBlank() || it.name.contains(query.trim(), ignoreCase = true) }) { f ->
                 Card(
                     Modifier.fillMaxWidth().clickable { current = f },
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = NazzelColors.Card),
+                    border = androidx.compose.foundation.BorderStroke(1.dp, NazzelColors.CardEdge)
                 ) {
                     Column(Modifier.padding(14.dp)) {
                         Text(f.name, style = MaterialTheme.typography.bodyLarge)
@@ -101,7 +115,7 @@ fun PlayerScreen(onOpenLog: () -> Unit) {
                         Text(
                             (if (f.isVideo) "video" else "audio") + " · " + mb + " MB",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = NazzelColors.Muted
                         )
                     }
                 }
@@ -171,7 +185,7 @@ private fun PlayerSurface(file: Playable, onClose: () -> Unit) {
             if (failed) {
                 Text(
                     stringResource(R.string.player_error),
-                    color = MaterialTheme.colorScheme.error,
+                    color = NazzelColors.Danger,
                     style = MaterialTheme.typography.bodyMedium
                 )
             }

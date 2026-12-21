@@ -50,6 +50,7 @@ class NazzelApp : Application() {
         // the user first fetches, downloads, or updates them; a tool/native
         // library failure must not prevent the UI from opening.
         runCatching { Prefs.init(this) }
+        runCatching { HistoryStore.init(this) }
         runCatching {
             AppLog.init(this)
             AppLog.add("APP", "start v" + BuildConfig.VERSION_NAME)

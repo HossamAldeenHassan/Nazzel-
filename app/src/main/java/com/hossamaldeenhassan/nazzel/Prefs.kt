@@ -11,7 +11,7 @@ object Prefs {
     // Eager defaults: first composition must never depend on Application
     // initialization having succeeded or on lateinit state.
     val language = MutableStateFlow("ar")
-    val accent = MutableStateFlow("blue")
+    val accent = MutableStateFlow("copper")
     val autoUpdate = MutableStateFlow(true)
     val lastUpdateCheck = MutableStateFlow(0L)
     val toolVersion = MutableStateFlow("")
@@ -21,7 +21,7 @@ object Prefs {
         val prefs = ctx.applicationContext.getSharedPreferences("nazzel_prefs", Context.MODE_PRIVATE)
         sp = prefs
         language.value = prefs.getString("lang", "ar") ?: "ar"
-        accent.value = prefs.getString("accent", "blue") ?: "blue"
+        accent.value = prefs.getString("accent", "copper") ?: "copper"
         autoUpdate.value = prefs.getBoolean("auto_update", true)
         lastUpdateCheck.value = prefs.getLong("last_update_check", 0L)
         toolVersion.value = prefs.getString("tool_version", "") ?: ""
