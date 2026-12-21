@@ -329,7 +329,7 @@ class ValidationTests(unittest.TestCase):
             app.estimate_compress_bytes(source, duration, "حتى 480p", "جودة عالية", "سريع"),
             app.estimate_compress_bytes(source, duration, "حتى 480p", "أصغر حجم", "سريع"),
         )
-        self.assertGreater(
+        self.assertLess(
             app.estimate_compress_bytes(source, duration, "حتى 480p", "متوازن", "سريع"),
             app.estimate_compress_bytes(source, duration, "حتى 480p", "متوازن", "أصغر حجم"),
         )
@@ -342,12 +342,12 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(app.NazzelError):
             app.parse_target_mb("abc")
         source_text = Path(app.__file__).read_text(encoding="utf-8")
-        self.assertEqual(app.APP_VERSION, "0.1.7")
+        self.assertEqual(app.APP_VERSION, "0.1.8")
         self.assertIn('variable.trace_add("write"', source_text)
         self.assertIn('self.target_var.trace_add("write"', source_text)
         self.assertIn("حلقة واحدة في نفس الوقت: أخف على الجهاز", source_text)
         self.assertIn("حلقتان معًا: قد تخلص المجموعة أسرع", source_text)
-        self.assertIn("أبطأ وضع، ويحاول يطلع أصغر ملف", source_text)
+        self.assertIn("أبطأ وضع وقد يأخذ وقتًا قريبًا من مدة الحلقة", source_text)
 
     def test_v017_unicode_title_is_preserved_safely(self):
         title = "《一生一世》片尾曲MV《續寫》單依純 再重來一次也會記得愛你這件事 | 愛奇藝"
@@ -371,6 +371,35 @@ class ValidationTests(unittest.TestCase):
             self.assertLessEqual(len((Path(tmp) / filename).as_posix().encode("utf-8")), 240)
         self.assertLess(app.output_title_byte_budget(Path("C:/" + "x" * 150)),
                         app.output_title_byte_budget(Path("C:/Downloads")))
+
+    def test_v018_calibrated_estimate_time_and_report(self):
+        # Hossam's real case: 153.5MB -> 99.2MB, balanced/smallest/480p.
+        # Duration inferred from the bitrate cap is about 12 minutes; the
+        # calibrated estimate must land near the real result, not 89.9MB.
+        est = app.estimate_compress_bytes(
+            int(153.5 * 1024 * 1024), 720, "حتى 480p", "متوازن", "أصغر حجم")
+        self.assertGreater(est, 94 * 1024 * 1024)
+        self.assertLess(est, 105 * 1024 * 1024)
+        low, high = app.estimate_time_range_seconds(720, "أصغر حجم")
+        self.assertLess(low, 736.7)
+        self.assertGreater(high, 736.7)
+        fast_low, fast_high = app.estimate_time_range_seconds(720, "سريع")
+        self.assertLess(fast_low, low)
+        self.assertLess(fast_high, high)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Sunshine.Through.the.Rain.S01E01.mp4"
+            src.write_bytes(b"x")
+            item = app.BatchCompressItem(
+                source=src, output=Path(tmp) / "out.mp4",
+                source_size=int(153.5 * 1024 * 1024), status="success",
+                output_size=int(99.2 * 1024 * 1024),
+                quality_label="متوازن/حتى 480p/أصغر حجم/libx264",
+                elapsed_seconds=736.7,
+            )
+            report = app.format_batch_report([item])
+            self.assertIn("الملف: Sunshine.Through.the.Rain.S01E01.mp4", report)
+            self.assertIn("الإعدادات: الجودة متوازن، الدقة حتى 480p، السرعة أصغر حجم، المشفر libx264", report)
+            self.assertIn("الوقت: 12.3 دقيقة (736.7 ثانية)", report)
 
 
 if __name__ == "__main__":

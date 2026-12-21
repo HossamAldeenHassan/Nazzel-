@@ -26,7 +26,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.7"
+APP_VERSION = "0.1.8"
 WINDOWS_BELOW_NORMAL = 0x00004000
 
 
@@ -94,7 +94,7 @@ SPEED_PRESETS = {"سريع": "veryfast", "متوازن": "fast", "أصغر حج�
 SPEED_NOTES = {
     "سريع": "سريع: يخلص أسرع، والجودة أقل شوية، والحجم قد يكون أكبر قليلًا.",
     "متوازن": "متوازن: وقت أطول من السريع، وتفاصيل أوضح، وحجم وسط.",
-    "أصغر حجم": "أصغر حجم: أبطأ وضع، ويحاول يطلع أصغر ملف ممكن بجودة مقبولة.",
+    "أصغر حجم": "أصغر حجم: أبطأ وضع وقد يأخذ وقتًا قريبًا من مدة الحلقة أو أكثر على لابتوب ضعيف؛ «سريع» غالبًا حجم قريب بوقت أقل بكثير.",
 }
 PARALLEL_NOTES = {
     "١": "حلقة واحدة في نفس الوقت: أخف على الجهاز، وهي الاختيار الأفضل للابتوب الضعيف.",
@@ -448,30 +448,49 @@ def estimate_compress_bytes(
     speed: str = "سريع",
     target_mb: float | None = None,
 ) -> int | None:
-    """Estimate from quality, resolution, speed and optional target.
+    """Calibrated estimate with an honest safety margin.
 
-    The encoder cap alone can be identical at 720p/480p/360p for an
-    already-efficient source, which made the displayed estimate look
-    frozen. Expected bitrate therefore also follows the chosen
-    resolution; speed makes only a small efficiency adjustment because
-    its main effect is processing time and detail retention."""
+    Real case (153.5MB, balanced quality, smallest speed, 480p): the old
+    estimate said 89.9MB and the result was 99.2MB. The encoder runs close
+    to its planned bitrate cap, so estimate from that cap with speed and
+    resolution utilisation, then add 8% instead of promising the low end."""
     if target_mb is not None:
         if target_mb <= 0:
             return None
         return int(target_mb * 1024 * 1024)
     if not duration or duration <= 0 or source_bytes <= 0:
         return None
+    cap = planned_video_kbps(source_bytes, duration, max_height_label, preset)
+    if cap is None:
+        return None
+    speed_util = {"سريع": 0.80, "متوازن": 0.90, "أصغر حجم": 0.95}.get(speed, 0.85)
     height = HEIGHT_PRESETS.get(max_height_label)
-    resolution_kbps = RESOLUTION_BITRATE_KBPS.get(height or 1080, 4000)
-    quality_scale = {"جودة عالية": 0.75, "متوازن": 0.5, "حجم أصغر": 0.38, "أصغر حجم": 0.28}.get(preset, 0.5)
-    source_factor = {"جودة عالية": 0.8, "متوازن": 0.6, "حجم أصغر": 0.45, "أصغر حجم": 0.35}.get(preset, 0.6)
-    source_kbps = source_bytes * 8 / duration / 1000
-    kbps = min(resolution_kbps * quality_scale, source_kbps * source_factor)
-    kbps *= {"سريع": 1.05, "متوازن": 1.0, "أصغر حجم": 0.95}.get(speed, 1.0)
-    kbps = max(120.0, kbps)
+    resolution_util = {360: 0.85, 480: 0.95, 720: 1.0, 1080: 1.0}.get(height or 1080, 1.0)
+    kbps = max(120.0, cap * speed_util * resolution_util)
     audio = 64 if kbps < 400 else 96 if kbps < 800 else 128
-    return int((kbps + audio) * 1000 / 8 * duration)
+    return int((kbps + audio) * 1000 / 8 * duration * 1.08)
 
+
+def estimate_time_range_seconds(duration: float | None, speed: str) -> tuple[float, float] | None:
+    """Conservative wall-time range from measured laptop ratios.
+
+    Antigravity's 120s 720p clip: fast 3.09x, balanced 2.18x, smallest
+    1.59x. A longer/complex episode in smallest mode took about real time
+    on Hossam's laptop, so the slow end must say so honestly."""
+    if not duration or duration <= 0:
+        return None
+    factors = {
+        "سريع": (3.0, 1.4),
+        "متوازن": (2.1, 1.0),
+        "أصغر حجم": (1.6, 0.85),
+    }.get(speed, (2.0, 1.0))
+    return duration / factors[0], duration / factors[1]
+
+
+def format_minutes_range(low_seconds: float, high_seconds: float) -> str:
+    low = max(0.1, low_seconds / 60)
+    high = max(low, high_seconds / 60)
+    return f"{low:.1f}–{high:.1f} دقيقة"
 
 def parse_target_mb(raw: str) -> float | None:
     """Return None for blank, raise NazzelError for an invalid target."""
@@ -594,28 +613,36 @@ def format_batch_report(items: list[BatchCompressItem]) -> str:
     before = sum(item.source_size for item in success)
     after = sum(item.output_size or 0 for item in success)
     lines = [
-        (
-            f"تقرير ضغط المجموعة: نجح {len(success)} من {len(items)}، "
-            f"فشل {len(failed)}، تخطي {len(skipped)}، إلغاء {len(cancelled)}."
-        )
+        "تقرير ضغط المجموعة",
+        f"النتيجة: نجح {len(success)} من {len(items)}، فشل {len(failed)}، "
+        f"تخطي {len(skipped)}، إلغاء {len(cancelled)}.",
     ]
     if success:
         saved = before - after
         percent = (saved / before * 100) if before else 0
-        lines.append(
-            f"حجم الناجح قبل {human_size(before)} ← بعد {human_size(after)} "
-            f"(توفير {human_size(max(saved, 0))}، {percent:.1f}%)."
-        )
+        lines.append(f"الحجم قبل: {human_size(before)}")
+        lines.append(f"الحجم بعد: {human_size(after)}")
+        lines.append(f"التوفير: {human_size(max(saved, 0))} ({percent:.1f}%)")
     for item in success:
         saved_pct = (100 - (item.output_size or 0) * 100 / item.source_size) if item.source_size else 0
+        lines.append(f"الملف: {item.source.name}")
         lines.append(
-            f"{item.source.name}: {human_size(item.source_size)} ← {human_size(item.output_size or 0)} "
-            f"(توفير {saved_pct:.1f}%) • {item.quality_label or 'جودة غير مسجلة'} • "
-            f"وقت {item.elapsed_seconds:.1f} ثانية" if item.elapsed_seconds is not None else
-            f"{item.source.name}: {human_size(item.source_size)} ← {human_size(item.output_size or 0)} (توفير {saved_pct:.1f}%)")
+            f"  الحجم: {human_size(item.source_size)} ← {human_size(item.output_size or 0)}، "
+            f"التوفير {saved_pct:.1f}%")
+        parts = (item.quality_label or "").split("/")
+        if len(parts) == 4:
+            lines.append(
+                f"  الإعدادات: الجودة {parts[0]}، الدقة {parts[1]}، "
+                f"السرعة {parts[2]}، المشفر {parts[3]}")
+        elif item.quality_label:
+            lines.append(f"  الإعدادات: {item.quality_label}")
+        if item.elapsed_seconds is not None:
+            lines.append(
+                f"  الوقت: {item.elapsed_seconds / 60:.1f} دقيقة "
+                f"({item.elapsed_seconds:.1f} ثانية)")
     total_time = sum(item.elapsed_seconds or 0 for item in success)
     if success:
-        lines.append(f"إجمالي وقت الضغط الناجح: {total_time/60:.1f} دقيقة.")
+        lines.append(f"إجمالي وقت الضغط الناجح: {total_time / 60:.1f} دقيقة.")
     for item in failed:
         lines.append(f"فشل وتخطيناه: {item.source.name} — {item.message or 'راجع السجل'}")
     for item in skipped:
@@ -1783,7 +1810,7 @@ class NazzelApp:
                     est = estimate_compress_bytes(
                         stat.st_size, dur, height_label, preset_label, speed_label, target_mb)
                     if est:
-                        estimates.append((stat.st_size, est))
+                        estimates.append((stat.st_size, est, dur or 0))
                 except OSError:
                     continue
             if token == self.probe_token:
@@ -1966,7 +1993,7 @@ class NazzelApp:
         for line in report.splitlines():
             self.log_line(line)
         append_history("تنزيل", f"مجموعة {len(self.download_items)} رابط", report.splitlines()[0] if report else "")
-        messagebox.showinfo(APP_NAME, report)
+        messagebox.showinfo(APP_NAME, "\n".join(rtl_text(line) for line in report.splitlines()))
         self.cancelled = False
         self._maybe_start_watch_queue()
 
@@ -2318,7 +2345,7 @@ class NazzelApp:
         for line in report.splitlines():
             self.log_line(line)
         append_history("ضغط", f"مجموعة {len(self.batch_items)} ملف", report.splitlines()[0] if report else "")
-        messagebox.showinfo(APP_NAME, report)
+        messagebox.showinfo(APP_NAME, "\n".join(rtl_text(line) for line in report.splitlines()))
         self.cancelled = False
         self._maybe_start_watch_queue()
 
@@ -2431,9 +2458,20 @@ class NazzelApp:
                 elif event == "compress_estimate":
                     token, estimates = payload
                     if token == self.probe_token and estimates and hasattr(self, "compress_estimate_label"):
-                        before = sum(a for a, _ in estimates); after = sum(b for _, b in estimates)
+                        before = sum(a for a, _, _ in estimates); after = sum(b for _, b, _ in estimates)
+                        total_duration = sum(d for _, _, d in estimates)
+                        low = int(after * 0.94); high = int(after * 1.08)
+                        time_range = estimate_time_range_seconds(total_duration, self.speed_var.get())
+                        time_text = (f" الوقت المتوقع تقريبًا {format_minutes_range(*time_range)}."
+                                     if time_range else "")
+                        warn = (" تنبيه: وضع أصغر حجم بطيء جدًا على اللابتوب؛ جرّب سريع لو الوقت أهم."
+                                if self.speed_var.get() == "أصغر حجم" else "")
                         self.compress_estimate_label.configure(
-                            text=rtl_text(f"تقدير قبل البدء ({self.preset_var.get()} • {self.height_var.get()} • {self.speed_var.get()}): {human_size(before)} ← حوالي {human_size(after)}. " + saving_warning(before, after)))
+                            text=rtl_text(
+                                f"تقدير قبل البدء ({self.preset_var.get()} • {self.height_var.get()} • {self.speed_var.get()}): "
+                                f"{human_size(before)} ← غالبًا بين {human_size(low)} و{human_size(high)} "
+                                f"(الأقرب حوالي {human_size(after)}). "
+                                + saving_warning(before, after) + time_text + warn))
                 elif event == "estimate":
                     total, unknown = payload
                     self.estimated_total = total; self.estimated_unknown = unknown
