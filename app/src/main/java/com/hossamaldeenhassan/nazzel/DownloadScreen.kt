@@ -44,6 +44,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private fun qualityLabel(height: Int, audioOnly: Boolean): String = when {
     audioOnly -> ""
@@ -53,8 +54,10 @@ private fun qualityLabel(height: Int, audioOnly: Boolean): String = when {
 
 private fun humanSize(bytes: Long): String = when {
     bytes <= 0L -> ""
-    bytes > 1024L * 1024L * 1024L -> String.format("%.1f GB", bytes / 1073741824.0)
-    else -> (bytes / (1024L * 1024L)).toString() + " MB"
+    bytes < 1024L -> bytes.toString() + " B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024.0)
+    bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / 1048576.0)
+    else -> String.format(Locale.US, "%.1f GB", bytes / 1073741824.0)
 }
 
 @Composable
@@ -247,7 +250,7 @@ fun DownloadScreen(pendingUrl: String?, onUrlConsumed: () -> Unit, onOpenLog: ()
                         Text(label, style = MaterialTheme.typography.bodyLarge)
                         val size = humanSize(q.approxBytes)
                         Text(
-                            size.ifBlank { stringResource(R.string.label_unknown_size) },
+                            if (size.isBlank()) stringResource(R.string.label_unknown_size) else "\u2248 " + size,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.End

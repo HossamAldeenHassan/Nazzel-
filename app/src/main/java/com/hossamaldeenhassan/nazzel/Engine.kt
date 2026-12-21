@@ -248,15 +248,38 @@ object Engine {
         }
         val heights = usable.filter { it.vcodec != null && it.vcodec != "none" && it.height > 0 }
             .map { it.height }.distinct().sortedDescending()
-        val audioBytes = usable.filter { it.acodec != null && it.acodec != "none" }
-            .maxOfOrNull { maxOf(it.fileSize, it.fileSizeApproximate) } ?: 0L
-        val qs = ArrayList<Quality>()
-        qs += Quality(0, false, 0L)
-        heights.forEach { h ->
-            val vb = usable.filter { it.height == h && it.vcodec != "none" && it.vcodec != null }
-                .maxOfOrNull { maxOf(it.fileSize, it.fileSizeApproximate) } ?: 0L
-            qs += Quality(h, false, if (vb > 0) vb + audioBytes else 0L)
+        // TikTok often omits filesize/filesize_approx. Estimate from the
+        // total bitrate (tbr is KBit/s) and duration instead of showing 0;
+        // when neither is available the UI says the size is unknown.
+        fun estimatedBytes(format: com.yausername.youtubedl_android.mapper.VideoFormat): Long = when {
+            format.fileSize > 0L -> format.fileSize
+            format.fileSizeApproximate > 0L -> format.fileSizeApproximate
+            format.tbr > 0 && info.duration > 0 -> format.tbr.toLong() * 1000L / 8L * info.duration.toLong()
+            else -> 0L
         }
+        val audioOnlyBytes = usable.filter {
+            it.acodec != null && it.acodec != "none" &&
+                (it.vcodec == null || it.vcodec == "none")
+        }.maxOfOrNull { estimatedBytes(it) } ?: 0L
+        // With no separate audio stream (typical TikTok), an MP3 is made
+        // from the combined file; estimate that from the audio bitrate.
+        val audioBytes = if (audioOnlyBytes > 0L) audioOnlyBytes else usable
+            .filter { it.acodec != null && it.acodec != "none" && it.abr > 0 && info.duration > 0 }
+            .maxOfOrNull { it.abr.toLong() * 1000L / 8L * info.duration.toLong() } ?: 0L
+        val qs = ArrayList<Quality>()
+        heights.forEach { h ->
+            val candidates = usable.filter { it.height == h && it.vcodec != "none" && it.vcodec != null }
+            val vb = candidates.maxOfOrNull { estimatedBytes(it) } ?: 0L
+            val combined = candidates.any { it.acodec != null && it.acodec != "none" }
+            val total = when {
+                vb <= 0L -> 0L
+                combined || !BuildConfig.HAS_FFMPEG -> vb
+                audioOnlyBytes > 0L -> vb + audioOnlyBytes
+                else -> vb
+            }
+            qs += Quality(h, false, total)
+        }
+        qs.add(0, Quality(0, false, qs.maxOfOrNull { it.approxBytes } ?: 0L))
         qs += Quality(0, true, audioBytes)
         AppLog.add("FETCH", "ok: " + heights.size + " heights")
         MediaInfo(info.title ?: "", info.uploader ?: "", info.duration, qs)
