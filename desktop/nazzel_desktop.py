@@ -18,12 +18,14 @@ import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.1.1"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
 MAX_DOWNLOAD = "4G"
+TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+DOWNLOAD_EXTENSIONS = VIDEO_EXTENSIONS | {".mp3", ".m4a", ".aac", ".opus", ".ogg", ".wav", ".flac"}
 
 QUALITY_FORMATS = {
     "أفضل جودة": "bv*+ba/b",
@@ -76,6 +78,28 @@ def validate_url(raw: str) -> str:
         address = None
     if address is not None and not address.is_global:
         raise NazzelError("عناوين الشبكة الخاصة أو المحلية غير مسموحة.")
+    return _normalize_telegram_url(url, parts)
+
+
+def _normalize_telegram_url(url: str, parts) -> str:
+    host = (parts.hostname or "").rstrip(".").lower()
+    if host == "web.telegram.org":
+        raise NazzelError(
+            "روابط web.telegram.org غير مدعومة هنا لأنها تحتاج تسجيل دخول بحساب تيليجرام. "
+            "افتح المنشور في تطبيق تيليجرام وانسخ رابط المنشور العام t.me، أو نزّل الفيديو من التطبيق ثم اضغطه من تبويب «ضغط فيديو»."
+        )
+    if host not in TELEGRAM_HOSTS:
+        return url
+    segments = [segment for segment in parts.path.split("/") if segment]
+    first = segments[0].lower() if segments else ""
+    if first == "c" or first == "joinchat" or first.startswith("+"):
+        raise NazzelError(
+            "رابط تيليجرام ده خاص أو رابط دعوة، ونزّل لا يسجّل الدخول بحسابك ولا يتجاوز حماية القنوات. "
+            "نزّل الفيديو من تطبيق تيليجرام نفسه، وبعدها اضغطه محليًا من تبويب «ضغط فيديو»."
+        )
+    if first == "s" and len(segments) >= 2:
+        segments = segments[1:]
+        return urlunsplit((parts.scheme, parts.netloc, "/" + "/".join(segments), parts.query, parts.fragment))
     return url
 
 
@@ -221,6 +245,104 @@ def human_size(size: int) -> str:
     return f"{value:.1f} GB"
 
 
+
+def is_telegram_url(url: str) -> bool:
+    try:
+        host = (urlsplit(url).hostname or "").rstrip(".").lower()
+    except Exception:
+        return False
+    return host in TELEGRAM_HOSTS or host == "web.telegram.org"
+
+
+def snapshot_output_files(output_dir: Path) -> dict[Path, tuple[int, int]]:
+    snapshot: dict[Path, tuple[int, int]] = {}
+    try:
+        children = list(output_dir.iterdir())
+    except OSError:
+        return snapshot
+    for child in children:
+        try:
+            if child.is_file():
+                stat = child.stat()
+                snapshot[child.resolve()] = (stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            continue
+    return snapshot
+
+
+def changed_download_files(
+    output_dir: Path, before: dict[Path, tuple[int, int]]
+) -> list[Path]:
+    changed: list[Path] = []
+    for path, state in snapshot_output_files(output_dir).items():
+        if path.suffix.lower() not in DOWNLOAD_EXTENSIONS:
+            continue
+        if state[0] <= 0:
+            continue
+        if before.get(path) != state:
+            changed.append(path)
+    return sorted(changed, key=lambda item: item.stat().st_mtime_ns if item.exists() else 0)
+
+
+def already_downloaded_file(lines: list[str]) -> Path | None:
+    for line in reversed(lines):
+        match = re.search(r"\[download\]\s+(.+?)\s+has already been downloaded", line)
+        if not match:
+            continue
+        candidate = Path(match.group(1).strip().strip('"'))
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                return candidate.resolve()
+        except OSError:
+            continue
+    return None
+
+
+def no_download_message(url: str, lines: list[str]) -> str:
+    returned_nothing = any("returned nothing" in line.lower() for line in lines)
+    if is_telegram_url(url):
+        detail = "تيليجرام لم يعرض رابط فيديو قابلًا للتنزيل في صفحة المعاينة العامة"
+        if returned_nothing:
+            detail += " (returned nothing)"
+        return (
+            f"ما نزلش ملف: {detail}. السبب غالبًا أن الفيديو أكبر من حد معاينة الويب "
+            "(حوالي 20MB)، أو مرفق كملف Document، أو القناة مانعة الحفظ/محمية أو خاصة. "
+            "الحل الآمن: نزّل الفيديو من تطبيق تيليجرام نفسه، وبعدها اضغطه محليًا من تبويب «ضغط فيديو»؛ "
+            "نزّل لن يطلب حساب تيليجرام ولن يتجاوز الحماية."
+        )
+    if returned_nothing:
+        return (
+            "ما نزلش ملف: أداة التنزيل لم تجد وسائط قابلة للتنزيل في الرابط (returned nothing). "
+            "تأكد أن الرابط لمنشور عام فيه فيديو أو صوت، وليس صفحة محمية أو ملفًا مرفقًا فقط."
+        )
+    return (
+        "ما نزلش ملف رغم أن أداة التنزيل انتهت دون رمز خطأ. "
+        "تأكد أن الرابط عام وفيه وسائط قابلة للتنزيل، ثم جرّب رابط المنشور المباشر."
+    )
+
+
+def classify_download_result(
+    code: int,
+    cancelled: bool,
+    url: str,
+    output_dir: Path,
+    before: dict[Path, tuple[int, int]],
+    lines: list[str],
+) -> tuple[bool, str, Path | None]:
+    """Return (success, Arabic message, saved file) without false success."""
+    if cancelled:
+        return False, "اتلغت العملية بطلبك", None
+    changed = changed_download_files(output_dir, before)
+    saved = changed[-1] if changed else already_downloaded_file(lines)
+    if code == 0 and saved is not None:
+        return True, f"خلص التنزيل بنجاح: {saved.name} ({human_size(saved.stat().st_size)})", saved
+    if code == 0:
+        return False, no_download_message(url, lines), None
+    if any("returned nothing" in line.lower() for line in lines):
+        return False, no_download_message(url, lines), None
+    return False, f"الأداة وقفت برمز {code}; راجع السجل", None
+
+
 def parse_download_percent(line: str) -> float | None:
     match = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
     return float(match.group(1)) if match else None
@@ -241,6 +363,11 @@ class NazzelApp:
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.current_output: Path | None = None
         self.source_size: int | None = None
+        self.cancelled = False
+        self.download_url = ""
+        self.download_output_dir: Path | None = None
+        self.download_before: dict[Path, tuple[int, int]] = {}
+        self.download_lines: list[str] = []
 
         root.title(f"{APP_NAME} {APP_VERSION}")
         root.geometry("920x700")
@@ -447,6 +574,11 @@ class NazzelApp:
             return
         self.current_output = None
         self.source_size = None
+        self.cancelled = False
+        self.download_url = request.url
+        self.download_output_dir = request.output_dir
+        self.download_before = snapshot_output_files(request.output_dir)
+        self.download_lines = []
         self.run_command(command, "download", f"بدأ التنزيل من {redact_url(request.url)}")
 
     def start_compress(self) -> None:
@@ -469,6 +601,7 @@ class NazzelApp:
             self.current_output = output
             self.source_size = source.stat().st_size
             self.compress_duration = duration or probe_duration_seconds(find_tool("ffprobe"), source)
+            self.cancelled = False
         except Exception as exc:
             messagebox.showerror(APP_NAME, str(exc))
             return
@@ -526,6 +659,9 @@ class NazzelApp:
 
     def handle_line(self, kind: str, line: str) -> None:
         if kind == "download":
+            self.download_lines.append(line)
+            if len(self.download_lines) > 500:
+                self.download_lines = self.download_lines[-500:]
             percent = parse_download_percent(line)
             if percent is not None:
                 self.progress.stop()
@@ -548,24 +684,44 @@ class NazzelApp:
     def handle_done(self, kind: str, code: int) -> None:
         self.set_running(False)
         self.refresh_tools_label()
-        if code == 0:
-            self.progress.configure(mode="determinate", value=100)
-            if kind == "compress" and self.current_output and self.current_output.exists():
+        was_cancelled = bool(getattr(self, "cancelled", False))
+        if was_cancelled:
+            self.progress.configure(mode="determinate", value=0)
+            self.status_label.configure(text="اتلغت العملية")
+            self.log_line("اتلغت العملية بطلبك")
+        elif kind == "compress":
+            if code == 0 and self.current_output and self.current_output.exists() and self.current_output.stat().st_size > 0:
+                self.progress.configure(mode="determinate", value=100)
                 new_size = self.current_output.stat().st_size
                 old = human_size(self.source_size or 0)
                 self.status_label.configure(
                     text=f"خلص الضغط: {old} ← {human_size(new_size)} • {self.current_output}"
                 )
                 self.log_line(f"تم الحفظ في {self.current_output}")
+            elif code == 0:
+                self.progress.configure(mode="determinate", value=0)
+                message = "ما اتعملش ملف مضغوط رغم انتهاء FFmpeg دون رمز خطأ؛ راجع السجل وجرّب مجلد حفظ آخر."
+                self.status_label.configure(text=message)
+                self.log_line(message)
             else:
-                self.status_label.configure(text="خلص التنزيل بنجاح")
-                self.log_line("خلص التنزيل بنجاح")
-        elif getattr(self, "cancelled", False):
-            self.status_label.configure(text="اتلغت العملية")
-            self.log_line("اتلغت العملية بطلبك")
+                self.progress.configure(mode="determinate", value=0)
+                self.status_label.configure(text=f"الأداة وقفت برمز {code}; راجع السجل")
+                self.log_line(f"انتهت الأداة برمز {code}")
         else:
-            self.status_label.configure(text=f"الأداة وقفت برمز {code}; راجع السجل")
-            self.log_line(f"انتهت الأداة برمز {code}")
+            output_dir = self.download_output_dir or Path(self.download_dir_var.get()).expanduser()
+            success, message, saved = classify_download_result(
+                code,
+                was_cancelled,
+                self.download_url,
+                output_dir,
+                self.download_before,
+                self.download_lines,
+            )
+            self.progress.configure(mode="determinate", value=100 if success else 0)
+            self.status_label.configure(text=message)
+            self.log_line(message)
+            if success and saved is not None:
+                self.log_line(f"تم الحفظ في {saved}")
         self.cancelled = False
 
     def cancel(self) -> None:

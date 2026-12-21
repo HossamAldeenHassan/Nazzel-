@@ -55,6 +55,94 @@ class ValidationTests(unittest.TestCase):
     def test_redaction_hides_query(self):
         self.assertEqual(app.redact_url("https://example.com/watch?token=secret"), "https://example.com/…")
 
+    def test_telegram_public_s_link_is_normalized(self):
+        self.assertEqual(
+            app.validate_url("https://t.me/s/telegram/441"),
+            "https://t.me/telegram/441",
+        )
+        self.assertEqual(
+            app.validate_url("https://telegram.me/s/example_channel/123?single"),
+            "https://telegram.me/example_channel/123?single",
+        )
+
+    def test_telegram_private_invite_and_web_links_are_rejected(self):
+        for url in [
+            "https://t.me/c/123456/789",
+            "https://t.me/+AbCdEfGh",
+            "https://t.me/joinchat/AbCdEfGh",
+            "https://web.telegram.org/a/#-1001234567890",
+        ]:
+            with self.subTest(url=url), self.assertRaises(app.NazzelError):
+                app.validate_url(url)
+
+    def test_exit_zero_without_file_is_not_success_for_telegram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            success, message, saved = app.classify_download_result(
+                0,
+                False,
+                "https://t.me/example/543",
+                output,
+                app.snapshot_output_files(output),
+                ["WARNING: Extractor telegram:embed returned nothing"],
+            )
+            self.assertFalse(success)
+            self.assertIsNone(saved)
+            self.assertIn("20MB", message)
+            self.assertIn("ضغط فيديو", message)
+            self.assertNotIn("خلص التنزيل بنجاح", message)
+
+    def test_exit_zero_without_file_is_not_success_generically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            success, message, saved = app.classify_download_result(
+                0, False, "https://example.com/post", output,
+                app.snapshot_output_files(output), [],
+            )
+            self.assertFalse(success)
+            self.assertIsNone(saved)
+            self.assertIn("ما نزلش ملف", message)
+
+    def test_exit_zero_with_new_file_is_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            before = app.snapshot_output_files(output)
+            saved_file = output / "clip [123].mp4"
+            saved_file.write_bytes(b"video")
+            success, message, saved = app.classify_download_result(
+                0, False, "https://example.com/v", output, before, [],
+            )
+            self.assertTrue(success)
+            self.assertEqual(saved, saved_file.resolve())
+            self.assertIn("خلص التنزيل بنجاح", message)
+
+    def test_already_downloaded_existing_file_is_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            saved_file = output / "clip.mp4"
+            saved_file.write_bytes(b"video")
+            before = app.snapshot_output_files(output)
+            success, _message, saved = app.classify_download_result(
+                0,
+                False,
+                "https://example.com/v",
+                output,
+                before,
+                [f"[download] {saved_file} has already been downloaded"],
+            )
+            self.assertTrue(success)
+            self.assertEqual(saved, saved_file.resolve())
+
+    def test_cancelled_download_is_never_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp)
+            success, message, saved = app.classify_download_result(
+                0, True, "https://example.com/v", output, {}, [],
+            )
+            self.assertFalse(success)
+            self.assertIsNone(saved)
+            self.assertIn("اتلغت", message)
+
 
 if __name__ == "__main__":
     unittest.main()
