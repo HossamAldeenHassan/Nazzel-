@@ -132,4 +132,6 @@
     <string name="err_compress_target">الحجم المستهدف غير صالح أو أصغر من اللازم لمدة الفيديو</string>
     <string name="err_compress_failed">فشل الضغط</string>
     <string name="err_telegram_private">رابط Telegram ده خاص أو يحتاج تسجيل دخول، فمش هيشتغل. جرّب رابط منشور من قناة أو مجموعة عامة.</string>
+    <string name="compress_error_detail">سبب الخطأ الحقيقي — انسخه وابعه:</string>
+    <string name="action_copy_error">نسخ سبب الخطأ</string>
 </resources>

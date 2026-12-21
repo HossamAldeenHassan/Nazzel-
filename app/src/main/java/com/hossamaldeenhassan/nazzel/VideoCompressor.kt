@@ -199,8 +199,27 @@ object VideoCompressor {
                     "target=${targetBytes ?: 0} encoder=MediaCodec/H.264 " +
                     "videoBitrate=$videoBitrate audioKbps=$audioKbps"
             )
-            runTransformer(ctx, input, output, info, options, videoBitrate, audioKbps) { pct ->
-                onProgress(5 + pct * 90 / 100)
+            try {
+                runTransformer(ctx, input, output, info, options, videoBitrate, audioKbps, safeFallback = false) { pct ->
+                    onProgress(5 + pct * 90 / 100)
+                }
+            } catch (first: NazzelError) {
+                if (first.msgRes != R.string.err_compress_failed) throw first
+                // One safe retry: 16-aligned dimensions and the encoder's
+                // own default settings. Some hardware encoders reject the
+                // requested bitrate/dimensions but accept their defaults.
+                AppLog.add("COMPRESS", "retrying with safe encoder settings")
+                runCatching { output.delete() }
+                try {
+                    runTransformer(ctx, input, output, info, options, videoBitrate, audioKbps, safeFallback = true) { pct ->
+                        onProgress(5 + pct * 90 / 100)
+                    }
+                } catch (second: NazzelError) {
+                    throw NazzelError(
+                        R.string.err_compress_failed,
+                        "attempt1: " + first.detail + "\nattempt2(safe): " + second.detail
+                    )
+                }
             }
 
             ensureActive()
@@ -226,18 +245,31 @@ object VideoCompressor {
         }
     }
 
-    private fun presetVideoBitrate(info: VideoProbe, options: CompressOptions, sourceBytes: Long): Int {
-        val outputHeight = when {
-            options.maxHeight > 0 && info.height > 0 -> min(info.height, options.maxHeight)
-            options.maxHeight > 0 -> options.maxHeight
-            info.height > 0 -> info.height
-            else -> 720
+    /**
+     * Output dimensions for a "360p"-style choice. The number caps the
+     * SHORT side, so a 720x1280 portrait video at 360p becomes 360x640,
+     * not 202x360. The old literal-height reading produced a ~202px-wide
+     * frame that hardware H.264 encoders can reject outright.
+     */
+    private fun outputSize(info: VideoProbe, options: CompressOptions, align16: Boolean = false): Pair<Int, Int> {
+        if (info.width <= 0 || info.height <= 0) {
+            val h = if (options.maxHeight > 0) options.maxHeight else 720
+            return (h * 16 / 9) to h
         }
-        val outputWidth = if (info.width > 0 && info.height > 0) {
-            max(2, (info.width.toDouble() * outputHeight / info.height).toInt())
+        val shortSide = min(info.width, info.height)
+        val scale = if (options.maxHeight > 0) {
+            min(1.0, options.maxHeight.toDouble() / shortSide)
+        } else 1.0
+        fun align(value: Double): Int = if (align16) {
+            max(16, (value.toInt() / 16) * 16)
         } else {
-            (outputHeight * 16 / 9).coerceAtLeast(2)
+            max(2, (value / 2.0).toInt() * 2)
         }
+        return align(info.width * scale) to align(info.height * scale)
+    }
+
+    private fun presetVideoBitrate(info: VideoProbe, options: CompressOptions, sourceBytes: Long): Int {
+        val (outputWidth, outputHeight) = outputSize(info, options)
         // 30 fps is a planning assumption only; MediaCodec still encodes the
         // source frame rate. Bits-per-pixel keeps the three presets apart at
         // every resolution instead of using one fixed bitrate for all videos.
@@ -265,6 +297,7 @@ object VideoCompressor {
         options: CompressOptions,
         videoBitrate: Int,
         audioKbps: Int,
+        safeFallback: Boolean,
         onProgress: (Int) -> Unit
     ) = suspendCancellableCoroutine<Unit> { continuation ->
         val handler = Handler(Looper.getMainLooper())
@@ -283,15 +316,18 @@ object VideoCompressor {
         handler.post {
             if (!continuation.isActive) return@post
             try {
-                val encoderFactory = DefaultEncoderFactory.Builder(ctx.applicationContext)
+                val encoderBuilder = DefaultEncoderFactory.Builder(ctx.applicationContext)
                     .setEnableFallback(true)
-                    .setRequestedVideoEncoderSettings(
-                        VideoEncoderSettings.Builder().setBitrate(videoBitrate).build()
-                    )
-                    .setRequestedAudioEncoderSettings(
-                        AudioEncoderSettings.Builder().setBitrate(audioKbps * 1000).build()
-                    )
-                    .build()
+                if (!safeFallback) {
+                    encoderBuilder
+                        .setRequestedVideoEncoderSettings(
+                            VideoEncoderSettings.Builder().setBitrate(videoBitrate).build()
+                        )
+                        .setRequestedAudioEncoderSettings(
+                            AudioEncoderSettings.Builder().setBitrate(audioKbps * 1000).build()
+                        )
+                }
+                val encoderFactory = encoderBuilder.build()
                 val listener = object : Transformer.Listener {
                     override fun onCompleted(composition: Composition, result: ExportResult) {
                         stopPolling()
@@ -309,7 +345,7 @@ object VideoCompressor {
                             continuation.resumeWithException(
                                 NazzelError(
                                     R.string.err_compress_failed,
-                                    exception.message ?: exception.javaClass.simpleName
+                                    exportDetail(exception, info, options, videoBitrate, audioKbps, safeFallback)
                                 )
                             )
                         }
@@ -322,22 +358,20 @@ object VideoCompressor {
                     .addListener(listener)
                     .build()
                 transformer = built
-                val outputHeight = when {
-                    options.maxHeight > 0 && info.height > 0 -> min(info.height, options.maxHeight)
-                    options.maxHeight > 0 -> options.maxHeight
-                    info.height > 0 -> info.height
-                    else -> 0
-                }
+                val (outputWidth, outputHeight) = outputSize(info, options, align16 = safeFallback)
                 val itemBuilder = EditedMediaItem.Builder(
                     MediaItem.fromUri(Uri.fromFile(input))
                 )
-                if (outputHeight > 0) {
-                    // Presentation also forces a real transcode at the chosen
-                    // bitrate instead of a same-codec transmux.
-                    itemBuilder.setEffects(
-                        Effects(emptyList(), listOf(Presentation.createForHeight(outputHeight)))
+                // Presentation also forces a real transcode at the chosen
+                // bitrate instead of a same-codec transmux.
+                val presentation = if (safeFallback) {
+                    Presentation.createForWidthAndHeight(
+                        outputWidth, outputHeight, Presentation.LAYOUT_SCALE_TO_FIT
                     )
+                } else {
+                    Presentation.createForHeight(outputHeight)
                 }
+                itemBuilder.setEffects(Effects(emptyList(), listOf(presentation)))
                 built.start(itemBuilder.build(), output.absolutePath)
                 val holder = ProgressHolder()
                 progressRunnable = object : Runnable {
@@ -358,12 +392,47 @@ object VideoCompressor {
                     continuation.resumeWithException(
                         NazzelError(
                             R.string.err_compress_failed,
-                            t.message ?: t.javaClass.simpleName
+                            exportDetail(t, info, options, videoBitrate, audioKbps, safeFallback)
                         )
                     )
                 }
             }
         }
+    }
+
+    /** Real, copyable failure reason instead of a bare "compression failed". */
+    private fun exportDetail(
+        t: Throwable,
+        info: VideoProbe,
+        options: CompressOptions,
+        videoBitrate: Int,
+        audioKbps: Int,
+        safeFallback: Boolean
+    ): String {
+        val (outW, outH) = outputSize(info, options, align16 = safeFallback)
+        val sb = StringBuilder()
+        sb.append("input=").append(info.width).append('x').append(info.height)
+            .append(" durationMs=").append(info.durationMs)
+            .append(" preset=").append(options.preset)
+            .append(" choice=").append(options.maxHeight).append('p')
+            .append(" output=").append(outW).append('x').append(outH)
+            .append(" videoBitrate=").append(videoBitrate)
+            .append(" audioKbps=").append(audioKbps)
+            .append(" safeFallback=").append(safeFallback)
+        var cur: Throwable? = t
+        var depth = 0
+        while (cur != null && depth < 5) {
+            sb.append("\n").append(cur.javaClass.name)
+            if (cur is ExportException) {
+                sb.append(" code=").append(cur.errorCode)
+                    .append(" (").append(cur.errorCodeName).append(')')
+                cur.codecInfo?.let { sb.append(" codec=").append(it) }
+            }
+            cur.message?.takeIf { it.isNotBlank() }?.let { sb.append(": ").append(it) }
+            cur = cur.cause
+            depth++
+        }
+        return sb.toString()
     }
 
     private suspend fun copyInput(

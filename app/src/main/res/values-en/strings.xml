@@ -123,4 +123,6 @@
     <string name="err_compress_target">The target size is invalid or too small for this duration</string>
     <string name="err_compress_failed">Compression failed</string>
     <string name="err_telegram_private">This Telegram link is private or needs sign-in, so it will not work. Try a post link from a public channel or group.</string>
+    <string name="compress_error_detail">Real error reason — copy and send it:</string>
+    <string name="action_copy_error">Copy error reason</string>
 </resources>
