@@ -10,3 +10,6 @@ checks weekly when automatic tool updates are enabled in Settings. That
 downloads executable tool code from the yt-dlp release channel; disable
 automatic updates in Settings if you do not trust that channel, and note
 the first-update migration still runs once so TikTok extraction can work.
+
+Local video compression uses AndroidX Media3 Transformer/Effect/Common
+1.11.1 (Apache License 2.0) with the device MediaCodec H.264/AAC encoders.

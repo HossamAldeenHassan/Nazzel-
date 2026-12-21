@@ -3,21 +3,39 @@ package com.hossamaldeenhassan.nazzel
 import android.content.Context
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.Presentation
+import androidx.media3.transformer.AudioEncoderSettings
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
-enum class CompressPreset(val crf: Int, val mpeg4Quality: Int, val audioKbps: Int) {
-    HIGH(23, 4, 128),
-    BALANCED(28, 6, 96),
-    SMALL(32, 8, 64)
+enum class CompressPreset(val bitsPerPixel: Double, val audioKbps: Int) {
+    HIGH(0.14, 128),
+    BALANCED(0.09, 96),
+    SMALL(0.055, 64)
 }
 
 data class CompressOptions(
@@ -44,12 +62,14 @@ data class CompressResult(
 )
 
 /**
- * Local-only video compression through the bundled FFmpeg executable.
+ * Local-only video compression through Android MediaCodec (Media3
+ * Transformer), outputting H.264 video and AAC audio in MP4. The FFmpeg
+ * build bundled for yt-dlp has no H.264/MPEG-4 encoder, so compression must
+ * not depend on it.
  *
  * Safety model: the picker hands us a content:// URI, never a user-typed
- * path. The video is copied into a generated file inside the app cache, every
- * FFmpeg argument is passed as a separate ProcessBuilder argument (no shell),
- * and the finished file is published as a new MediaStore entry. The original
+ * path. The video is copied into a generated file inside the app cache and
+ * the finished file is published as a new MediaStore entry. The original
  * file is never modified or deleted.
  */
 object VideoCompressor {
@@ -117,9 +137,6 @@ object VideoCompressor {
         options: CompressOptions,
         onProgress: (Int) -> Unit
     ): CompressResult = withContext(Dispatchers.IO) {
-        if (!BuildConfig.HAS_FFMPEG) {
-            throw NazzelError(R.string.err_compress_unavailable, "slim build has no ffmpeg")
-        }
         val info = probe(ctx, uri)
         if (info.sizeBytes > MAX_INPUT_BYTES) {
             throw NazzelError(R.string.err_compress_too_large, "input over 4 GB")
@@ -132,12 +149,6 @@ object VideoCompressor {
         }
         if (targetBytes != null && info.durationMs <= 0L) {
             throw NazzelError(R.string.err_compress_target, "duration unknown")
-        }
-
-        Engine.ensureTools(ctx)
-        val ffmpeg = File(Engine.ffmpegExecutable(ctx))
-        if (!ffmpeg.isFile) {
-            throw NazzelError(R.string.err_compress_unavailable, "ffmpeg executable missing")
         }
 
         val work = File(ctx.cacheDir, "compress/" + System.currentTimeMillis())
@@ -167,80 +178,34 @@ object VideoCompressor {
                 throw NazzelError(R.string.err_compress_space, "not enough free space")
             }
 
-            val encoders = encoderList(ffmpeg)
-            val videoEncoder = when {
-                "libx264" in encoders -> "libx264"
-                "mpeg4" in encoders -> "mpeg4"
-                else -> throw NazzelError(
-                    R.string.err_compress_unavailable, "no H.264/MPEG-4 encoder in bundled ffmpeg"
-                )
-            }
-            val audioEncoder = if ("aac" in encoders) "aac" else "copy"
-            AppLog.add(
-                "COMPRESS",
-                "start bytes=$before preset=${options.preset} height=${options.maxHeight} " +
-                    "target=${targetBytes ?: 0} encoder=$videoEncoder"
-            )
-
-            val scale = if (options.maxHeight > 0) {
-                "scale=-2:min(ih\\,${options.maxHeight}):flags=lanczos"
-            } else {
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-            }
-
+            val audioKbps: Int
+            val videoBitrate: Int
             if (targetBytes != null) {
                 val durationSec = info.durationMs / 1000.0
                 val totalKbps = (targetBytes * 8.0 / durationSec / 1000.0).toInt()
-                val audioKbps = min(options.preset.audioKbps, max(32, totalKbps / 8))
+                audioKbps = min(options.preset.audioKbps, max(32, totalKbps / 8))
                 val videoKbps = totalKbps - audioKbps
                 if (videoKbps < 80) {
                     throw NazzelError(R.string.err_compress_target, "target too small for duration")
                 }
-                // Two passes so the final size lands close to the target.
-                runFfmpeg(
-                    ffmpeg,
-                    baseArgs(input, scale, videoEncoder, options) + listOf(
-                        "-b:v", "${videoKbps}k",
-                        "-maxrate", "${videoKbps}k",
-                        "-bufsize", "${videoKbps * 2}k",
-                        "-pass", "1",
-                        "-passlogfile", File(work, "pass").absolutePath,
-                        "-an", "-f", "null", "/dev/null"
-                    ),
-                    info.durationMs
-                ) { pct -> onProgress(5 + pct * 45 / 100) }
-                runFfmpeg(
-                    ffmpeg,
-                    baseArgs(input, scale, videoEncoder, options) + listOf(
-                        "-b:v", "${videoKbps}k",
-                        "-maxrate", "${videoKbps}k",
-                        "-bufsize", "${videoKbps * 2}k",
-                        "-pass", "2",
-                        "-passlogfile", File(work, "pass").absolutePath
-                    ) + audioArgs(audioEncoder, audioKbps) + listOf(
-                        "-movflags", "+faststart", output.absolutePath
-                    ),
-                    info.durationMs
-                ) { pct -> onProgress(50 + pct * 45 / 100) }
+                videoBitrate = videoKbps * 1000
             } else {
-                val qualityArgs = if (videoEncoder == "libx264") {
-                    listOf("-crf", options.preset.crf.toString())
-                } else {
-                    listOf("-q:v", options.preset.mpeg4Quality.toString())
-                }
-                runFfmpeg(
-                    ffmpeg,
-                    baseArgs(input, scale, videoEncoder, options) + qualityArgs +
-                        audioArgs(audioEncoder, options.preset.audioKbps) + listOf(
-                            "-movflags", "+faststart", output.absolutePath
-                        ),
-                    info.durationMs
-                ) { pct -> onProgress(5 + pct * 90 / 100) }
+                audioKbps = options.preset.audioKbps
+                videoBitrate = presetVideoBitrate(info, options, before)
+            }
+            AppLog.add(
+                "COMPRESS",
+                "start bytes=$before preset=${options.preset} height=${options.maxHeight} " +
+                    "target=${targetBytes ?: 0} encoder=MediaCodec/H.264 " +
+                    "videoBitrate=$videoBitrate audioKbps=$audioKbps"
+            )
+            runTransformer(ctx, input, output, info, options, videoBitrate, audioKbps) { pct ->
+                onProgress(5 + pct * 90 / 100)
             }
 
             ensureActive()
             if (!output.isFile || output.length() <= 0L) {
-                throw NazzelError(R.string.err_compress_failed, "ffmpeg produced no output")
+                throw NazzelError(R.string.err_compress_failed, "MediaCodec produced no output")
             }
             onProgress(97)
             val displayName = outputDisplayName(info.name)
@@ -261,32 +226,145 @@ object VideoCompressor {
         }
     }
 
-    private fun baseArgs(
-        input: File,
-        scale: String,
-        videoEncoder: String,
-        options: CompressOptions
-    ): List<String> {
-        val args = mutableListOf(
-            "-hide_banner", "-nostdin", "-y",
-            "-i", input.absolutePath,
-            "-map", "0:v:0",
-            "-map", "0:a?",
-            "-map_metadata", "-1",
-            "-vf", scale,
-            "-c:v", videoEncoder,
-            "-pix_fmt", "yuv420p",
-            "-threads", "0"
-        )
-        if (videoEncoder == "libx264") {
-            args += listOf("-preset", "veryfast", "-profile:v", "high")
+    private fun presetVideoBitrate(info: VideoProbe, options: CompressOptions, sourceBytes: Long): Int {
+        val outputHeight = when {
+            options.maxHeight > 0 && info.height > 0 -> min(info.height, options.maxHeight)
+            options.maxHeight > 0 -> options.maxHeight
+            info.height > 0 -> info.height
+            else -> 720
         }
-        return args
+        val outputWidth = if (info.width > 0 && info.height > 0) {
+            max(2, (info.width.toDouble() * outputHeight / info.height).toInt())
+        } else {
+            (outputHeight * 16 / 9).coerceAtLeast(2)
+        }
+        // 30 fps is a planning assumption only; MediaCodec still encodes the
+        // source frame rate. Bits-per-pixel keeps the three presets apart at
+        // every resolution instead of using one fixed bitrate for all videos.
+        var bitrate = (outputWidth.toDouble() * outputHeight * 30.0 *
+            options.preset.bitsPerPixel).toInt()
+        if (info.durationMs > 0 && sourceBytes > 0) {
+            val sourceTotalBitrate = sourceBytes * 8.0 * 1000.0 / info.durationMs
+            val sourceVideoBitrate = max(80_000.0, sourceTotalBitrate - options.preset.audioKbps * 1000.0)
+            val capFactor = when (options.preset) {
+                CompressPreset.HIGH -> 1.0
+                CompressPreset.BALANCED -> 0.85
+                CompressPreset.SMALL -> 0.65
+            }
+            bitrate = min(bitrate, (sourceVideoBitrate * capFactor).toInt())
+        }
+        return bitrate.coerceIn(80_000, 20_000_000)
     }
 
-    private fun audioArgs(encoder: String, kbps: Int): List<String> =
-        if (encoder == "copy") listOf("-c:a", "copy")
-        else listOf("-c:a", encoder, "-b:a", "${kbps}k", "-ac", "2")
+    @OptIn(UnstableApi::class)
+    private suspend fun runTransformer(
+        ctx: Context,
+        input: File,
+        output: File,
+        info: VideoProbe,
+        options: CompressOptions,
+        videoBitrate: Int,
+        audioKbps: Int,
+        onProgress: (Int) -> Unit
+    ) = suspendCancellableCoroutine<Unit> { continuation ->
+        val handler = Handler(Looper.getMainLooper())
+        var transformer: Transformer? = null
+        var progressRunnable: Runnable? = null
+        fun stopPolling() {
+            progressRunnable?.let { handler.removeCallbacks(it) }
+            progressRunnable = null
+        }
+        continuation.invokeOnCancellation {
+            handler.post {
+                stopPolling()
+                runCatching { transformer?.cancel() }
+            }
+        }
+        handler.post {
+            if (!continuation.isActive) return@post
+            try {
+                val encoderFactory = DefaultEncoderFactory.Builder(ctx.applicationContext)
+                    .setEnableFallback(true)
+                    .setRequestedVideoEncoderSettings(
+                        VideoEncoderSettings.Builder().setBitrate(videoBitrate).build()
+                    )
+                    .setRequestedAudioEncoderSettings(
+                        AudioEncoderSettings.Builder().setBitrate(audioKbps * 1000).build()
+                    )
+                    .build()
+                val listener = object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, result: ExportResult) {
+                        stopPolling()
+                        if (continuation.isActive) continuation.resume(Unit)
+                    }
+
+                    override fun onError(
+                        composition: Composition,
+                        result: ExportResult,
+                        exception: ExportException
+                    ) {
+                        stopPolling()
+                        AppLog.error("COMPRESS", "MediaCodec export failed", exception)
+                        if (continuation.isActive) {
+                            continuation.resumeWithException(
+                                NazzelError(
+                                    R.string.err_compress_failed,
+                                    exception.message ?: exception.javaClass.simpleName
+                                )
+                            )
+                        }
+                    }
+                }
+                val built = Transformer.Builder(ctx.applicationContext)
+                    .setVideoMimeType(MimeTypes.VIDEO_H264)
+                    .setAudioMimeType(MimeTypes.AUDIO_AAC)
+                    .setEncoderFactory(encoderFactory)
+                    .addListener(listener)
+                    .build()
+                transformer = built
+                val outputHeight = when {
+                    options.maxHeight > 0 && info.height > 0 -> min(info.height, options.maxHeight)
+                    options.maxHeight > 0 -> options.maxHeight
+                    info.height > 0 -> info.height
+                    else -> 0
+                }
+                val itemBuilder = EditedMediaItem.Builder(
+                    MediaItem.fromUri(Uri.fromFile(input))
+                )
+                if (outputHeight > 0) {
+                    // Presentation also forces a real transcode at the chosen
+                    // bitrate instead of a same-codec transmux.
+                    itemBuilder.setEffects(
+                        Effects(emptyList(), listOf(Presentation.createForHeight(outputHeight)))
+                    )
+                }
+                built.start(itemBuilder.build(), output.absolutePath)
+                val holder = ProgressHolder()
+                progressRunnable = object : Runnable {
+                    override fun run() {
+                        if (!continuation.isActive) return
+                        val state = runCatching { built.getProgress(holder) }.getOrNull()
+                        if (state == Transformer.PROGRESS_STATE_AVAILABLE) {
+                            onProgress(holder.progress.coerceIn(0, 100))
+                        }
+                        handler.postDelayed(this, 500L)
+                    }
+                }
+                handler.postDelayed(progressRunnable!!, 500L)
+            } catch (t: Throwable) {
+                stopPolling()
+                AppLog.error("COMPRESS", "MediaCodec export start failed", t)
+                if (continuation.isActive) {
+                    continuation.resumeWithException(
+                        NazzelError(
+                            R.string.err_compress_failed,
+                            t.message ?: t.javaClass.simpleName
+                        )
+                    )
+                }
+            }
+        }
+    }
 
     private suspend fun copyInput(
         ctx: Context,
@@ -312,75 +390,6 @@ object VideoCompressor {
                     onCopied(copied)
                 }
             }
-        }
-    }
-
-    private suspend fun encoderList(ffmpeg: File): Set<String> {
-        val out = runProcess(listOf(ffmpeg.absolutePath, "-hide_banner", "-encoders")) { }.second
-        return out.lineSequence()
-            .mapNotNull { line ->
-                val parts = line.trim().split(Regex("\\s+"))
-                if (parts.size >= 2 && parts[0].length == 6) parts[1] else null
-            }
-            .toSet()
-    }
-
-    private suspend fun runFfmpeg(
-        ffmpeg: File,
-        args: List<String>,
-        durationMs: Long,
-        onProgress: (Int) -> Unit
-    ) {
-        val tail = ArrayDeque<String>()
-        val exit = runProcess(
-            listOf(ffmpeg.absolutePath, "-progress", "pipe:1", "-nostats") + args
-        ) { line ->
-            if (tail.size >= 24) tail.removeFirst()
-            tail.addLast(line)
-            val us = Regex("out_time_(?:us|ms)=(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull()
-            if (us != null && durationMs > 0) {
-                val pct = (us / 1000L * 100L / durationMs).toInt().coerceIn(0, 100)
-                onProgress(pct)
-            }
-        }.first
-        if (exit != 0) {
-            val detail = tail.joinToString("\n")
-                .replace(Regex("/data/[^\\s]+"), "<path>")
-                .takeLast(600)
-            throw NazzelError(R.string.err_compress_failed, detail.ifBlank { "ffmpeg exit $exit" })
-        }
-        onProgress(100)
-    }
-
-    /**
-     * Runs a process without a shell. Cancelling the coroutine destroys the
-     * process, so the UI cancel button really stops FFmpeg.
-     */
-    private suspend fun runProcess(
-        command: List<String>,
-        onLine: (String) -> Unit
-    ): Pair<Int, String> = withContext(Dispatchers.IO) {
-        val process = ProcessBuilder(command)
-            .redirectErrorStream(true)
-            .start()
-        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause != null) runCatching { process.destroy() }
-        }
-        try {
-            val output = StringBuilder()
-            process.inputStream.bufferedReader().useLines { lines ->
-                for (line in lines) {
-                    ensureActive()
-                    if (output.length < 200_000) output.append(line).append('\n')
-                    onLine(line)
-                }
-            }
-            val exit = process.waitFor()
-            ensureActive()
-            exit to output.toString()
-        } finally {
-            cancelHandle?.dispose()
-            if (process.isAlive) runCatching { process.destroy() }
         }
     }
 

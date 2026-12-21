@@ -37,9 +37,7 @@ object Engine {
     // current stable yt-dlp release pinned by the desktop installer too.
     private const val MIN_YTDLP_VERSION = "2026.12.12"
     private const val UPDATE_CHECK_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
-    private const val TIKTOK_USER_AGENT =
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-            "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
+    private const val TIKTOK_USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
     private val initLock = Mutex()
 
     @Volatile
