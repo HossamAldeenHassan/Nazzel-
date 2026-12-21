@@ -125,7 +125,7 @@ object Engine {
 
     private fun compareToolVersion(a: String, b: String): Int {
         fun parts(v: String): List<Int> =
-            Regex("\d+").findAll(v).map { it.value.toIntOrNull() ?: 0 }.toList()
+            Regex("\\d+").findAll(v).map { it.value.toIntOrNull() ?: 0 }.toList()
         val left = parts(a)
         val right = parts(b)
         for (i in 0 until maxOf(left.size, right.size)) {
