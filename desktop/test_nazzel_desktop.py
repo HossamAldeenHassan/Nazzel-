@@ -180,6 +180,58 @@ class ValidationTests(unittest.TestCase):
             self.assertEqual(first.read_bytes(), b"1234")
             self.assertEqual(second.read_bytes(), b"123456")
 
+    def test_parse_download_urls_dedupes_and_keeps_invalid_as_failed(self):
+        items = app.parse_download_urls(
+            "https://example.com/a\n"
+            "https://example.com/a\n"
+            "https://t.me/s/channel/12, https://example.com/b\n"
+            "https://t.me/c/123/456\n"
+            "# تعليق\n"
+        )
+        self.assertEqual(
+            [(item.url, item.status) for item in items],
+            [
+                ("https://example.com/a", "pending"),
+                ("https://t.me/channel/12", "pending"),
+                ("https://example.com/b", "pending"),
+                ("https://t.me/c/123/456", "failed"),
+            ],
+        )
+
+    def test_read_urls_file_and_download_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "links.txt"
+            path.write_text("https://example.com/a\nhttps://example.com/b\n", encoding="utf-8-sig")
+            self.assertIn("https://example.com/a", app.read_urls_file(path))
+        items = [
+            app.DownloadBatchItem("https://example.com/a", "success", "تم", Path("a.mp4"), 1000),
+            app.DownloadBatchItem("https://example.com/b?token=secret", "failed", "ما نزلش ملف"),
+            app.DownloadBatchItem("https://example.com/c", "skipped", "لم يبدأ"),
+        ]
+        report = app.format_download_report(items, "حتى 360p")
+        self.assertIn("نجح 1 من 3", report)
+        self.assertIn("حتى 360p", report)
+        self.assertNotIn("secret", report)
+
+    def test_watch_tracker_waits_for_stable_new_file_and_never_repeats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            watch = root / "telegram"; output = root / "compressed"
+            watch.mkdir(); output.mkdir()
+            (watch / "old episode.mp4").write_bytes(b"old")
+            tracker = app.WatchFolderTracker(watch, output, stable_polls=2)
+            self.assertEqual(tracker.poll(), [])
+            new = watch / "episode 1.mp4"
+            new.write_bytes(b"1234")
+            self.assertEqual(tracker.poll(), [])
+            new.write_bytes(b"12345678")
+            self.assertEqual(tracker.poll(), [])
+            self.assertEqual(tracker.poll(), [new.resolve()])
+            self.assertEqual(tracker.poll(), [])
+            (watch / "episode 1_compressed.mp4").write_bytes(b"done")
+            self.assertEqual(tracker.poll(), [])
+            self.assertEqual(tracker.poll(), [])
+
     def test_batch_report_counts_failures_and_sizes(self):
         items = [
             app.BatchCompressItem(Path("one.mp4"), Path("one_compressed.mp4"), 1000, "success", "تم", 400),

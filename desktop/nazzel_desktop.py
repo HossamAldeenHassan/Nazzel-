@@ -16,12 +16,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.3"
+APP_VERSION = "0.1.4"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
 MAX_DOWNLOAD = "4G"
 TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
@@ -460,6 +461,142 @@ def classify_download_result(
     return False, f"الأداة وقفت برمز {code}; راجع السجل", None
 
 
+@dataclass
+class DownloadBatchItem:
+    url: str
+    status: str = "pending"  # pending/running/success/failed/skipped/cancelled
+    message: str = ""
+    output: Path | None = None
+    output_size: int | None = None
+
+
+def parse_download_urls(text: str) -> list[DownloadBatchItem]:
+    """Parse one URL per line (spaces/commas also split), de-duplicated.
+
+    Invalid lines stay in the queue as failed items so the user sees exactly
+    which link was skipped and why, instead of the whole batch refusing.
+    """
+    items: list[DownloadBatchItem] = []
+    seen: set[str] = set()
+    uncommented = "\n".join(
+        line for line in (text or "").splitlines() if not line.strip().startswith("#")
+    )
+    for token in re.split(r"[\s,;]+", uncommented):
+        raw = token.strip().strip("<>\"'")
+        if not raw or raw.startswith("#"):
+            continue
+        try:
+            url = validate_url(raw)
+        except NazzelError as exc:
+            key = f"invalid:{raw.lower()}"
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(DownloadBatchItem(url=raw, status="failed", message=str(exc)))
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        items.append(DownloadBatchItem(url=url))
+    return items
+
+
+def read_urls_file(raw_path: str | Path) -> str:
+    path = Path(str(raw_path)).expanduser()
+    if not path.is_file():
+        raise NazzelError("اختر ملفًا نصيًا موجودًا فيه الروابط.")
+    if path.stat().st_size > 1024 * 1024:
+        raise NazzelError("ملف الروابط أكبر من 1MB؛ قسّمه أو الصق الروابط مباشرة.")
+    return path.read_text(encoding="utf-8-sig", errors="replace")
+
+
+def format_download_report(items: list[DownloadBatchItem], quality: str) -> str:
+    success = [item for item in items if item.status == "success"]
+    failed = [item for item in items if item.status == "failed"]
+    skipped = [item for item in items if item.status == "skipped"]
+    cancelled = [item for item in items if item.status == "cancelled"]
+    total = sum(item.output_size or 0 for item in success)
+    lines = [
+        (
+            f"تقرير تنزيل المجموعة ({quality}): نجح {len(success)} من {len(items)}، "
+            f"فشل {len(failed)}، تخطي {len(skipped)}، إلغاء {len(cancelled)}."
+        )
+    ]
+    if success:
+        lines.append(f"الحجم الكلي للناجح {human_size(total)}.")
+    for item in success:
+        lines.append(f"نجح: {item.output.name if item.output else redact_url(item.url)}")
+    for item in failed:
+        lines.append(f"فشل وتخطيناه: {redact_url(item.url)} — {item.message or 'راجع السجل'}")
+    for item in skipped:
+        lines.append(f"لم يبدأ: {redact_url(item.url)}")
+    for item in cancelled:
+        lines.append(f"اتلغى أثناء تنزيله: {redact_url(item.url)}")
+    return "\n".join(lines)
+
+
+class WatchFolderTracker:
+    """Detect newly finished videos in a folder without re-queueing them.
+
+    Files already present when watching starts are the baseline and are
+    never queued. A new video is ready only after its size and mtime stay
+    identical across ``stable_polls`` consecutive polls, so a download that
+    is still being written is not compressed half-finished. Compressed
+    outputs (``_compressed``) and anything inside the output folder are
+    ignored, and each path is queued at most once.
+    """
+
+    def __init__(self, folder: Path, output_dir: Path, stable_polls: int = 2) -> None:
+        self.folder = folder.resolve()
+        self.output_dir = output_dir.resolve()
+        self.stable_polls = max(2, stable_polls)
+        self.baseline: set[Path] = set(self._videos())
+        self.candidates: dict[Path, tuple[int, int, int]] = {}
+        self.queued: set[Path] = set()
+
+    def _videos(self) -> dict[Path, tuple[int, int]]:
+        found: dict[Path, tuple[int, int]] = {}
+        try:
+            children = list(self.folder.iterdir())
+        except OSError:
+            return found
+        for child in children:
+            try:
+                if not child.is_file() or child.suffix.lower() not in VIDEO_EXTENSIONS:
+                    continue
+                if child.stem.lower().endswith("_compressed"):
+                    continue
+                resolved = child.resolve()
+                if resolved.parent == self.output_dir:
+                    continue
+                stat = child.stat()
+                if stat.st_size > 0:
+                    found[resolved] = (stat.st_size, stat.st_mtime_ns)
+            except OSError:
+                continue
+        return found
+
+    def poll(self) -> list[Path]:
+        current = self._videos()
+        ready: list[Path] = []
+        for path, state in current.items():
+            if path in self.baseline or path in self.queued:
+                continue
+            previous = self.candidates.get(path)
+            if previous is not None and previous[:2] == state:
+                count = previous[2] + 1
+            else:
+                count = 1
+            self.candidates[path] = (state[0], state[1], count)
+            if count >= self.stable_polls:
+                self.queued.add(path)
+                ready.append(path)
+        for path in list(self.candidates):
+            if path not in current:
+                del self.candidates[path]
+        return sorted(ready, key=_natural_sort_key)
+
+
 def parse_download_percent(line: str) -> float | None:
     match = re.search(r"\[download\]\s+(\d+(?:\.\d+)?)%", line)
     return float(match.group(1)) if match else None
@@ -513,6 +650,18 @@ class NazzelApp:
         self.batch_height = "حتى 720p"
         self.batch_target: float | None = None
         self.compress_duration: float | None = None
+        self.download_items: list[DownloadBatchItem] = []
+        self.download_index = 0
+        self.download_active = False
+        self.download_quality = "حتى 720p"
+        self.download_yt_dlp: Path | None = None
+        self.watch_enabled = False
+        self.watch_tracker: WatchFolderTracker | None = None
+        self.watch_queue: list[Path] = []
+        self.watch_current: Path | None = None
+        self.watch_last_poll = 0.0
+        self.watch_done = 0
+        self.watch_failed = 0
         self.page = "download"
         self._chip_groups: dict[str, list[tuple[str, object]]] = {}
 
@@ -669,8 +818,8 @@ class NazzelApp:
 
         self.nav_buttons = {}
         for row, (name, text, hint) in enumerate((
-            ("download", "تنزيل من رابط", "يوتيوب وتيليجرام العام"),
-            ("compress", "ضغط الحلقات", "ملف أو مجلد كامل"),
+            ("download", "تنزيل الروابط", "رابط أو مجموعة كاملة"),
+            ("compress", "ضغط الحلقات", "ملف أو مجلد أو تلقائي"),
         ), start=3):
             btn = ctk.CTkButton(
                 side, text=text, height=58, corner_radius=16, anchor="e",
@@ -704,8 +853,8 @@ class NazzelApp:
             else:
                 page.grid_remove()
         titles = {
-            "download": ("تنزيل من رابط", "الصق الرابط، اختر الجودة، وسيب الباقي على نزّل."),
-            "compress": ("ضغط الحلقات", "حلقة واحدة أو مجلد كامل — الأصل لا يُمس أبدًا."),
+            "download": ("تنزيل الروابط", "رابط واحد أو مجموعة كاملة بجودة واحدة، وسيب الباقي على نزّل."),
+            "compress": ("ضغط الحلقات", "حلقة أو مجلد كامل أو ضغط تلقائي — الأصل لا يُمس أبدًا."),
         }
         title, subtitle = titles[name]
         self.page_title.configure(text=title)
@@ -754,16 +903,40 @@ class NazzelApp:
     # ---------- الصفحات ----------
     def _build_download_page(self, page):
         body = self.card(
-            page, "١", "الصق رابط الفيديو",
-            "يوتيوب أو منشور تيليجرام عام. الروابط الخاصة والدعوة تُرفض لحمايتك.",
+            page, "١", "الصق رابطًا أو مجموعة روابط",
+            "رابط في كل سطر. التكرار يتشال تلقائيًا، والروابط الخاصة والدعوة تُرفض لحمايتك.",
         )
+        self.urls_box = ctk.CTkTextbox(
+            body, height=104, corner_radius=12, font=self.font(13),
+            fg_color=self.FIELD, text_color=self.INK,
+            border_width=1, border_color=self.CARD_EDGE,
+            scrollbar_button_color=self.CARD_EDGE,
+        )
+        self.urls_box.grid(sticky="ew")
+        self.urls_box.bind("<KeyRelease>", lambda _event: self.refresh_url_count())
         row = ctk.CTkFrame(body, fg_color="transparent")
-        row.grid(sticky="ew")
+        row.grid(sticky="ew", pady=(12, 0))
         row.grid_columnconfigure(0, weight=1)
-        self.url_var = tk.StringVar()
-        self.entry(row, self.url_var, "https://…").grid(row=0, column=0, sticky="ew")
-        self.button(row, "لصق الرابط", self.paste_url, width=150, height=48).grid(
-            row=0, column=1, padx=(12, 0))
+        self.url_count_label = self.label(
+            row, "لسه ما فيش روابط — الصق رابطًا واحدًا أو مجموعة كاملة.",
+            13, self.TEAL, "bold", anchor="w",
+        )
+        self.url_count_label.grid(row=0, column=0, sticky="w")
+        self.button(row, "مسح", self.clear_urls, width=100, height=44).grid(row=0, column=1)
+        self.button(row, "استيراد ملف نصي", self.import_urls_file, width=180, height=44).grid(
+            row=0, column=2, padx=(10, 0))
+        self.button(row, "لصق الروابط", self.paste_url, width=150, height=44).grid(
+            row=0, column=3, padx=(10, 0))
+        self.label(body, "قائمة التنزيل وحالة كل رابط", 13, weight="bold").grid(
+            sticky="e", pady=(16, 8))
+        self.download_list = ctk.CTkTextbox(
+            body, height=86, corner_radius=12, font=self.font(12),
+            fg_color=self.FIELD, text_color=self.INK,
+            border_width=1, border_color=self.CARD_EDGE,
+            scrollbar_button_color=self.CARD_EDGE,
+        )
+        self.download_list.grid(sticky="ew")
+        self.download_list.configure(state="disabled")
 
         body = self.card(
             page, "٢", "اختر الجودة ومكان الحفظ",
@@ -784,19 +957,19 @@ class NazzelApp:
         ).grid(row=0, column=1, padx=(12, 0))
 
         body = self.card(
-            page, "٣", "ابدأ التنزيل",
-            "هتشوف التقدم تحت. لو تيليجرام لم يعرض ملفًا، هنقول السبب والحل بدل نجاح كاذب.",
+            page, "٣", "ابدأ تنزيل المجموعة",
+            "هننزّل رابطًا بعد رابط بنفس الجودة ومكان الحفظ، ولو واحد فشل هنكمل الباقي ونعرض تقريرًا.",
         )
         actions = ctk.CTkFrame(body, fg_color="transparent")
         actions.grid(sticky="ew")
         actions.grid_columnconfigure(0, weight=1)
         self.label(actions, "نزّل فقط ما تملك حق تنزيله.", 12, self.MUTED, anchor="w").grid(
             row=0, column=0, sticky="w")
-        self.cancel_button = self.button(actions, "إلغاء", self.cancel, width=120, height=52)
+        self.cancel_button = self.button(actions, "إلغاء المجموعة", self.cancel, width=160, height=52)
         self.cancel_button.grid(row=0, column=1, padx=(12, 0))
         self.cancel_button.configure(state="disabled")
         self.download_button = self.button(
-            actions, "ابدأ التنزيل الآن", self.start_download,
+            actions, "ابدأ تنزيل المجموعة", self.start_download,
             primary=True, width=220, height=52, size=16,
         )
         self.download_button.grid(row=0, column=2)
@@ -876,6 +1049,46 @@ class NazzelApp:
         )
         self.compress_button.grid(row=0, column=2, padx=(12, 0))
 
+        body = self.card(
+            page, "٤", "ضغط تلقائي لأي حلقة جديدة",
+            "أي فيديو جديد يكتمل ويستقر حجمه يضغط بجودة الخطوة ٢ لمجلد منفصل، دون لمس الأصل.",
+        )
+        self.label(body, "المجلد اللي هنرابقه", 13, weight="bold").grid(sticky="e", pady=(0, 8))
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.grid(sticky="ew")
+        row.grid_columnconfigure(0, weight=1)
+        self.watch_dir_var = tk.StringVar(value=str(Path.home() / "Downloads"))
+        self.entry(row, self.watch_dir_var).grid(row=0, column=0, sticky="ew")
+        self.button(
+            row, "اختيار مجلد المراقبة", lambda: self.choose_dir(self.watch_dir_var),
+            width=200, height=48,
+        ).grid(row=0, column=1, padx=(12, 0))
+        self.label(body, "المضغوط هيتحفظ فين؟ (مجلد منفصل)", 13, weight="bold").grid(
+            sticky="e", pady=(14, 8))
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.grid(sticky="ew")
+        row.grid_columnconfigure(0, weight=1)
+        self.watch_output_var = tk.StringVar(
+            value=str(Path.home() / "Downloads" / "Nazzel" / "compressed"))
+        self.entry(row, self.watch_output_var).grid(row=0, column=0, sticky="ew")
+        self.button(
+            row, "اختيار مجلد المخرجات", lambda: self.choose_dir(self.watch_output_var),
+            width=200, height=48,
+        ).grid(row=0, column=1, padx=(12, 0))
+        actions = ctk.CTkFrame(body, fg_color="transparent")
+        actions.grid(sticky="ew", pady=(16, 0))
+        actions.grid_columnconfigure(0, weight=1)
+        self.watch_status_label = self.label(
+            actions, "المراقبة متوقفة. الملفات الموجودة أصلًا لن تُضغط، الجديد فقط.",
+            13, self.MUTED, "bold", anchor="w",
+        )
+        self.watch_status_label.grid(row=0, column=0, sticky="w")
+        self.watch_button = self.button(
+            actions, "تشغيل المراقبة", self.toggle_watch,
+            primary=True, width=220, height=52, size=16,
+        )
+        self.watch_button.grid(row=0, column=1, padx=(12, 0))
+
     # ---------- منطق الواجهة ----------
     @staticmethod
     def default_output() -> str:
@@ -888,10 +1101,80 @@ class NazzelApp:
 
     def paste_url(self) -> None:
         try:
-            self.url_var.set(self.root.clipboard_get().strip())
-            self.set_status("اتلصق الرابط. راجع الجودة ومكان الحفظ، ثم اضغط «ابدأ التنزيل الآن».", "info")
+            text = self.root.clipboard_get().strip()
         except tk.TclError:
-            messagebox.showinfo(APP_NAME, "الحافظة فارغة. انسخ رابط الفيديو أولًا ثم اضغط لصق.")
+            text = ""
+        if not text:
+            messagebox.showinfo(APP_NAME, "الحافظة فارغة. انسخ رابطًا أو مجموعة روابط أولًا ثم اضغط لصق.")
+            return
+        existing = self.urls_box.get("1.0", "end").strip()
+        self.urls_box.delete("1.0", "end")
+        self.urls_box.insert("1.0", (existing + "\n" + text).strip() if existing else text)
+        self.refresh_url_count()
+        self.set_status("اتلصقت الروابط. راجع الجودة ومكان الحفظ، ثم اضغط «ابدأ تنزيل المجموعة».", "info")
+
+    def clear_urls(self) -> None:
+        self.urls_box.delete("1.0", "end")
+        self.download_items = []
+        self.refresh_url_count()
+        self.refresh_download_list()
+        self.set_status("اتمسحت الروابط. الصق رابطًا أو مجموعة أو استورد ملفًا نصيًا.", "info")
+
+    def import_urls_file(self) -> None:
+        chosen = filedialog.askopenfilename(
+            title="اختر ملفًا نصيًا فيه الروابط",
+            filetypes=[("ملفات نصية", "*.txt *.md *.csv"), ("كل الملفات", "*.*")],
+        )
+        if not chosen:
+            return
+        try:
+            text = read_urls_file(chosen)
+        except Exception as exc:
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        existing = self.urls_box.get("1.0", "end").strip()
+        self.urls_box.delete("1.0", "end")
+        self.urls_box.insert("1.0", (existing + "\n" + text).strip() if existing else text)
+        self.refresh_url_count()
+        self.set_status(f"استوردنا الروابط من {Path(chosen).name}. راجع الجودة ثم ابدأ المجموعة.", "info")
+
+    def refresh_url_count(self) -> None:
+        items = parse_download_urls(self.urls_box.get("1.0", "end"))
+        valid = sum(1 for item in items if item.status == "pending")
+        invalid = len(items) - valid
+        if not items:
+            text = "لسه ما فيش روابط — الصق رابطًا واحدًا أو مجموعة كاملة."
+        else:
+            text = f"{valid} رابط جاهز للتنزيل بعد إزالة التكرار"
+            if invalid:
+                text += f" • {invalid} رابط غير صالح هيتخطى ويظهر سببه في القائمة"
+        self.url_count_label.configure(text=text)
+        if not self.download_active:
+            self.download_items = items
+            self.refresh_download_list()
+
+    def refresh_download_list(self) -> None:
+        labels = {
+            "pending": "في الانتظار",
+            "running": "جاري التنزيل…",
+            "success": "نجح ✓",
+            "failed": "فشل وتخطيناه ✗",
+            "skipped": "لم يبدأ",
+            "cancelled": "اتلغى",
+        }
+        self.download_list.configure(state="normal")
+        self.download_list.delete("1.0", "end")
+        if not self.download_items:
+            self.download_list.insert("end", "القائمة فاضية — الصق الروابط في الخطوة ١ وهتظهر هنا بحالتها.")
+        for index, item in enumerate(self.download_items, 1):
+            detail = ""
+            if item.status == "success" and item.output is not None:
+                detail = f" — {item.output.name} ({human_size(item.output_size or 0)})"
+            elif item.message and item.status in {"failed", "skipped", "cancelled"}:
+                detail = f" — {item.message}"
+            self.download_list.insert(
+                "end", f"{index}. [{labels.get(item.status, item.status)}] {redact_url(item.url)}{detail}\n")
+        self.download_list.configure(state="disabled")
 
     def choose_dir(self, variable) -> None:
         chosen = filedialog.askdirectory(initialdir=variable.get() or str(Path.home()))
@@ -1006,24 +1289,207 @@ class NazzelApp:
             yt_dlp = find_tool("yt-dlp")
             if yt_dlp is None:
                 raise NazzelError("yt-dlp غير موجود. شغّل install-tools.ps1 بجانب البرنامج ثم افتحه من جديد.")
-            request = DownloadRequest(
-                url=validate_url(self.url_var.get()),
-                output_dir=ensure_output_dir(self.download_dir_var.get()),
-                quality=self.quality_var.get(),
-            )
-            command = build_download_command(request, yt_dlp, find_tool("ffmpeg"))
+            items = parse_download_urls(self.urls_box.get("1.0", "end"))
+            if not items:
+                raise NazzelError("الصق رابطًا واحدًا على الأقل، أو استورد ملفًا نصيًا فيه الروابط.")
+            if not any(item.status == "pending" for item in items):
+                raise NazzelError("كل الروابط غير صالحة؛ راجع القائمة في الخطوة ١ وصححها.")
+            output_dir = ensure_output_dir(self.download_dir_var.get())
+            if self.quality_var.get() == "صوت MP3 فقط" and find_tool("ffmpeg") is None:
+                raise NazzelError("تحويل الصوت إلى MP3 يحتاج FFmpeg. شغّل install-tools.ps1 أولًا.")
         except Exception as exc:
             self.set_status(str(exc), "error")
             messagebox.showerror(APP_NAME, str(exc))
             return
+        self.download_items = items
+        self.download_index = 0
+        self.download_active = True
+        self.download_quality = self.quality_var.get()
+        self.download_yt_dlp = yt_dlp
+        self.download_output_dir = output_dir
+        self.cancelled = False
         self.current_output = None
         self.source_size = None
+        self.refresh_download_list()
+        self.set_running(True)
+        self._set_progress(0)
+        valid = sum(1 for item in items if item.status == "pending")
+        self.log_line(
+            f"بدأ تنزيل مجموعة: {valid} رابط صالح من {len(items)}، جودة {self.download_quality}، "
+            f"الحفظ في {output_dir}. الفاشل هيتخطى ونكمل الباقي."
+        )
+        self._start_next_download_item()
+
+    def _finish_download_batch(self) -> None:
+        self.download_active = False
+        self.set_running(False)
+        self.refresh_tools_label()
+        self.refresh_download_list()
+        report = format_download_report(self.download_items, self.download_quality)
+        success = sum(1 for item in self.download_items if item.status == "success")
+        failed = sum(1 for item in self.download_items if item.status == "failed")
+        self._set_progress(100 if success else 0)
+        self.progress_text.configure(text=f"خلص {success} من {len(self.download_items)}")
+        self.set_status(
+            f"خلصت مجموعة التنزيل: نجح {success} من {len(self.download_items)}"
+            + (f"، وفشل {failed} وتخطيناهم. التقرير الكامل تحت." if failed else ". التقرير الكامل تحت."),
+            "success" if success and not failed else "error" if not success else "info",
+        )
+        for line in report.splitlines():
+            self.log_line(line)
+        messagebox.showinfo(APP_NAME, report)
         self.cancelled = False
-        self.download_url = request.url
-        self.download_output_dir = request.output_dir
-        self.download_before = snapshot_output_files(request.output_dir)
-        self.download_lines = []
-        self.run_command(command, "download", f"بدأ التنزيل من {redact_url(request.url)}")
+        self._maybe_start_watch_queue()
+
+    def _start_next_download_item(self) -> None:
+        while self.download_index < len(self.download_items):
+            item = self.download_items[self.download_index]
+            if item.status == "failed":
+                self.log_line(f"فشل وتخطيناه: {redact_url(item.url)} — {item.message}")
+                self.download_index += 1
+                continue
+            item.status = "running"
+            self.refresh_download_list()
+            try:
+                assert self.download_yt_dlp is not None
+                assert self.download_output_dir is not None
+                request = DownloadRequest(
+                    url=item.url,
+                    output_dir=self.download_output_dir,
+                    quality=self.download_quality,
+                )
+                command = build_download_command(request, self.download_yt_dlp, find_tool("ffmpeg"))
+            except Exception as exc:
+                item.status = "failed"
+                item.message = str(exc)
+                self.log_line(f"فشل وتخطيناه: {redact_url(item.url)} — {exc}")
+                self.download_index += 1
+                self.refresh_download_list()
+                continue
+            self.download_url = item.url
+            self.download_before = snapshot_output_files(self.download_output_dir)
+            self.download_lines = []
+            total = len(self.download_items)
+            overall = self.download_index / total * 100
+            self._set_progress(overall)
+            self.progress_text.configure(
+                text=f"رابط {self.download_index + 1} من {total} • الإجمالي {overall:.0f}%")
+            self.set_status(
+                f"جاري تنزيل رابط {self.download_index + 1} من {total} "
+                f"({self.download_quality}) من {redact_url(item.url)}",
+                "working",
+            )
+            self.log_line(f"[{self.download_index + 1}/{total}] بدأ التنزيل من {redact_url(item.url)}")
+            self.process = None
+            self.run_command(command, "download", f"جاري تنزيل رابط {self.download_index + 1} من {total}")
+            return
+        self._finish_download_batch()
+
+    # ---------- الضغط التلقائي بمراقبة مجلد ----------
+    def toggle_watch(self) -> None:
+        if self.watch_enabled:
+            self.watch_enabled = False
+            self.watch_tracker = None
+            self.watch_queue = []
+            self.watch_button.configure(text="تشغيل المراقبة")
+            self.watch_status_label.configure(
+                text="المراقبة متوقفة. أي ضغط شغال دلوقتي هيكمل، ومفيش ملفات جديدة هتتاخد.",
+                text_color=self.MUTED,
+            )
+            self.log_line("اتوقفت مراقبة المجلد بطلبك.")
+            return
+        try:
+            ffmpeg = find_tool("ffmpeg")
+            if ffmpeg is None:
+                raise NazzelError("FFmpeg غير موجود. شغّل install-tools.ps1 بجانب البرنامج ثم افتحه من جديد.")
+            folder = Path(self.watch_dir_var.get().strip()).expanduser()
+            if not folder.is_dir():
+                raise NazzelError("اختر مجلد مراقبة موجودًا، مثل مجلد تنزيلات تيليجرام.")
+            output_dir = ensure_output_dir(self.watch_output_var.get())
+            if output_dir == folder.resolve():
+                raise NazzelError("مجلد المخرجات لازم يكون منفصلًا عن مجلد المراقبة حتى لا نعيد ضغط النتائج.")
+            target_text = self.target_var.get().strip()
+            if target_text and float(target_text) <= 0:
+                raise NazzelError("الحجم المستهدف في الخطوة ٢ لازم يكون أكبر من صفر، أو اتركه فارغًا.")
+        except Exception as exc:
+            self.set_status(str(exc), "error")
+            messagebox.showerror(APP_NAME, str(exc))
+            return
+        self.watch_enabled = True
+        self.watch_tracker = WatchFolderTracker(folder, output_dir)
+        self.watch_queue = []
+        self.watch_done = 0
+        self.watch_failed = 0
+        self.watch_last_poll = 0.0
+        self.watch_button.configure(text="إيقاف المراقبة")
+        self.watch_status_label.configure(
+            text=f"المراقبة شغالة على {folder} — الجديد المكتمل فقط، بجودة الخطوة ٢.",
+            text_color=self.TEAL,
+        )
+        self.set_status(
+            "المراقبة شغالة. أي حلقة جديدة تكتمل في المجلد هتضغط تلقائيًا للمخرجات المنفصلة.",
+            "success",
+        )
+        self.log_line(
+            f"بدأت مراقبة {folder} ← {output_dir}. الملفات الموجودة أصلًا لن تُضغط، "
+            "والجديد ينتظر استقرار حجمه قبل الضغط."
+        )
+
+    def _poll_watch_folder(self) -> None:
+        if not self.watch_enabled or self.watch_tracker is None:
+            return
+        now = time.monotonic()
+        if now - self.watch_last_poll < 2.0:
+            return
+        self.watch_last_poll = now
+        for path in self.watch_tracker.poll():
+            if path not in self.watch_queue and path != self.watch_current:
+                self.watch_queue.append(path)
+                self.log_line(f"اكتشفنا فيديو جديد مكتمل: {path.name} ({human_size(path.stat().st_size)}) — في قائمة الضغط التلقائي.")
+                self.watch_status_label.configure(
+                    text=f"المراقبة شغالة • في الانتظار {len(self.watch_queue)} • خلص {self.watch_done} • فشل {self.watch_failed}",
+                    text_color=self.TEAL,
+                )
+                self.set_status(f"حلقة جديدة جاهزة للضغط التلقائي: {path.name}", "info")
+        self._maybe_start_watch_queue()
+
+    def _maybe_start_watch_queue(self) -> None:
+        if (
+            not self.watch_queue
+            or self.watch_current is not None
+            or self.download_active
+            or self.batch_active
+            or (self.process is not None and self.process.poll() is None)
+        ):
+            return
+        source = self.watch_queue.pop(0)
+        try:
+            ffmpeg = find_tool("ffmpeg")
+            if ffmpeg is None:
+                raise NazzelError("FFmpeg غير موجود.")
+            output_dir = ensure_output_dir(self.watch_output_var.get())
+            self.batch_items = plan_batch_outputs([source], output_dir)
+            target_text = self.target_var.get().strip()
+            self.batch_index = 0
+            self.batch_active = True
+            self.batch_ffmpeg = ffmpeg
+            self.batch_preset = self.preset_var.get()
+            self.batch_height = self.height_var.get()
+            self.batch_target = float(target_text) if target_text else None
+            self.watch_current = source
+            self.cancelled = False
+        except Exception as exc:
+            self.watch_failed += 1
+            self.log_line(f"فشل الضغط التلقائي وتخطيناه: {source.name} — {exc}")
+            self.watch_status_label.configure(
+                text=f"المراقبة شغالة • في الانتظار {len(self.watch_queue)} • خلص {self.watch_done} • فشل {self.watch_failed}",
+                text_color=self.TEAL,
+            )
+            self.root.after(300, self._maybe_start_watch_queue)
+            return
+        self.set_running(True)
+        self.log_line(f"بدأ الضغط التلقائي: {source.name} بجودة {self.batch_preset} ودقة {self.batch_height}. الأصل لن يُمس.")
+        self._start_next_batch_item()
 
     def start_compress(self) -> None:
         try:
@@ -1066,6 +1532,39 @@ class NazzelApp:
         self._start_next_batch_item()
 
     def _finish_batch(self) -> None:
+        if self.watch_current is not None:
+            item = self.batch_items[0] if self.batch_items else None
+            source = self.watch_current
+            self.watch_current = None
+            self.batch_active = False
+            self.set_running(False)
+            self.refresh_tools_label()
+            if item is not None and item.status == "success":
+                self.watch_done += 1
+                message = (
+                    f"خلص الضغط التلقائي: {source.name} "
+                    f"({human_size(item.source_size)} ← {human_size(item.output_size or 0)}) "
+                    f"في {item.output.name}. الأصل زي ما هو."
+                )
+                self.set_status(message, "success")
+                self.log_line(message)
+            else:
+                self.watch_failed += 1
+                reason = item.message if item is not None else "راجع السجل"
+                message = f"ما خلصش الضغط التلقائي لـ{source.name}: {reason}. الأصل زي ما هو ومش هنعيد المحاولة تلقائيًا."
+                self.set_status(message, "error")
+                self.log_line(message)
+            self._set_progress(100 if item is not None and item.status == "success" else 0)
+            self.progress_text.configure(
+                text=f"تلقائي: خلص {self.watch_done} • فشل {self.watch_failed}")
+            if self.watch_enabled:
+                self.watch_status_label.configure(
+                    text=f"المراقبة شغالة • في الانتظار {len(self.watch_queue)} • خلص {self.watch_done} • فشل {self.watch_failed}",
+                    text_color=self.TEAL,
+                )
+            self.cancelled = False
+            self.root.after(300, self._maybe_start_watch_queue)
+            return
         self.batch_active = False
         self.set_running(False)
         self.refresh_tools_label()
@@ -1083,6 +1582,7 @@ class NazzelApp:
             self.log_line(line)
         messagebox.showinfo(APP_NAME, report)
         self.cancelled = False
+        self._maybe_start_watch_queue()
 
     def _start_next_batch_item(self) -> None:
         while self.batch_index < len(self.batch_items):
@@ -1136,7 +1636,7 @@ class NazzelApp:
             return
         self.process = None
         self.set_running(True)
-        if kind == "download":
+        if kind == "download" and not self.download_active:
             self._set_progress(None)
             self.progress_text.configure(text="جاري التنزيل…")
             self.set_status(message, "working")
@@ -1175,7 +1675,16 @@ class NazzelApp:
                     kind, code = payload  # type: ignore[misc]
                     self.handle_done(kind, code)
                 elif event == "error":
-                    if self.batch_active and self.batch_index < len(self.batch_items):
+                    if self.download_active and self.download_index < len(self.download_items):
+                        item = self.download_items[self.download_index]
+                        item.status = "failed"
+                        item.message = f"تعذر تشغيل yt-dlp: {payload}"
+                        self.log_line(f"فشل وتخطيناه: {redact_url(item.url)} — {item.message}")
+                        self.download_index += 1
+                        self.process = None
+                        self.refresh_download_list()
+                        self._start_next_download_item()
+                    elif self.batch_active and self.batch_index < len(self.batch_items):
                         item = self.batch_items[self.batch_index]
                         item.status = "failed"
                         item.message = f"تعذر تشغيل FFmpeg: {payload}"
@@ -1191,6 +1700,7 @@ class NazzelApp:
                         messagebox.showerror(APP_NAME, str(payload))
         except queue.Empty:
             pass
+        self._poll_watch_folder()
         self.root.after(100, self.poll_events)
 
     def handle_line(self, kind: str, line: str) -> None:
@@ -1200,9 +1710,20 @@ class NazzelApp:
                 self.download_lines = self.download_lines[-500:]
             percent = parse_download_percent(line)
             if percent is not None:
-                self._set_progress(percent)
-                self.progress_text.configure(text=f"{percent:.0f}%")
-                self.set_status(f"جاري التنزيل… {percent:.1f}%", "working")
+                if self.download_active and self.download_items:
+                    total = len(self.download_items)
+                    overall = (self.download_index + percent / 100) / total * 100
+                    self._set_progress(overall)
+                    self.progress_text.configure(
+                        text=f"رابط {self.download_index + 1} من {total} • الإجمالي {overall:.0f}%")
+                    self.set_status(
+                        f"جاري تنزيل رابط {self.download_index + 1} من {total}… {percent:.1f}%",
+                        "working",
+                    )
+                else:
+                    self._set_progress(percent)
+                    self.progress_text.configure(text=f"{percent:.0f}%")
+                    self.set_status(f"جاري التنزيل… {percent:.1f}%", "working")
             self.log_line(line)
         else:
             if line.startswith("out_time_ms=") and getattr(self, "compress_duration", None):
@@ -1261,6 +1782,42 @@ class NazzelApp:
             self._start_next_batch_item()
             return
 
+        if kind == "download" and self.download_active:
+            item = self.download_items[self.download_index]
+            if was_cancelled:
+                item.status = "cancelled"
+                item.message = "اتلغى بطلبك"
+                for remaining in self.download_items[self.download_index + 1:]:
+                    if remaining.status == "pending":
+                        remaining.status = "skipped"
+                        remaining.message = "لم يبدأ بسبب الإلغاء"
+                self.log_line(f"اتلغت مجموعة التنزيل أثناء {redact_url(item.url)}")
+                self.refresh_download_list()
+                self._finish_download_batch()
+                return
+            output_dir = self.download_output_dir or Path(self.download_dir_var.get()).expanduser()
+            success, message, saved = classify_download_result(
+                code, was_cancelled, item.url, output_dir,
+                self.download_before, self.download_lines,
+            )
+            if success and saved is not None:
+                item.status = "success"
+                item.output = saved
+                item.output_size = saved.stat().st_size
+                item.message = "تم"
+                self.log_line(
+                    f"نجح [{self.download_index + 1}/{len(self.download_items)}] "
+                    f"{saved.name} ({human_size(item.output_size)})"
+                )
+            else:
+                item.status = "failed"
+                item.message = message
+                self.log_line(f"فشل وتخطيناه: {redact_url(item.url)} — {message}")
+            self.download_index += 1
+            self.refresh_download_list()
+            self._start_next_download_item()
+            return
+
         self.set_running(False)
         self.refresh_tools_label()
         if was_cancelled:
@@ -1295,11 +1852,17 @@ class NazzelApp:
             self.process.terminate()
             self.progress_text.configure(text="جاري الإلغاء…")
             self.set_status("جاري إلغاء العملية الحالية…", "working")
-        elif self.batch_active:
+        elif self.batch_active or self.download_active:
             self.cancelled = True
             self.set_status("جاري إلغاء المجموعة…", "working")
 
     def on_close(self) -> None:
+        if self.watch_enabled and self.process is None:
+            if not messagebox.askyesno(
+                APP_NAME,
+                "المراقبة والضغط التلقائي شغالين وهيقفوا لو قفلت البرنامج. تقفل؟",
+            ):
+                return
         if self.process is not None:
             if not messagebox.askyesno(APP_NAME, "في عملية شغالة. تقفل وتلغيها؟"):
                 return
