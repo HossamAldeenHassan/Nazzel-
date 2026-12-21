@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.1"
+APP_VERSION = "0.1.2"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
 MAX_DOWNLOAD = "4G"
 TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
@@ -32,10 +32,11 @@ QUALITY_FORMATS = {
     "حتى 1080p": "bv*[height<=1080]+ba/b[height<=1080]/b",
     "حتى 720p": "bv*[height<=720]+ba/b[height<=720]/b",
     "حتى 480p": "bv*[height<=480]+ba/b[height<=480]/b",
+    "حتى 360p": "bv*[height<=360]+ba/b[height<=360]/b",
     "صوت MP3 فقط": "ba/b",
 }
 CRF_PRESETS = {"جودة عالية": 20, "متوازن": 24, "حجم أصغر": 28, "أصغر حجم": 32}
-HEIGHT_PRESETS = {"الدقة الأصلية": None, "حتى 1080p": 1080, "حتى 720p": 720, "حتى 480p": 480}
+HEIGHT_PRESETS = {"الدقة الأصلية": None, "حتى 1080p": 1080, "حتى 720p": 720, "حتى 480p": 480, "حتى 360p": 360}
 
 
 class NazzelError(ValueError):
@@ -201,20 +202,37 @@ def probe_duration_seconds(ffprobe: Path | None, source: Path) -> float | None:
 
 
 def build_compress_command(
-    req: CompressRequest, ffmpeg: Path, duration_seconds: float | None
+    req: CompressRequest,
+    ffmpeg: Path,
+    duration_seconds: float | None,
+    planned_output: Path | None = None,
 ) -> tuple[list[str], Path]:
     source = validate_video_file(str(req.source))
     output_dir = ensure_output_dir(str(req.output_dir))
     if req.preset not in CRF_PRESETS or req.max_height_label not in HEIGHT_PRESETS:
         raise NazzelError("اختيار الضغط أو الدقة غير معروف.")
-    output = unique_path(output_dir / f"{source.stem}_compressed.mp4")
-    if output.resolve() == source:
+    output = planned_output.resolve() if planned_output is not None else unique_path(
+        output_dir / f"{source.stem}_compressed.mp4"
+    )
+    if output.parent != output_dir:
+        raise NazzelError("ملف الإخراج لازم يكون داخل مجلد الحفظ المختار.")
+    if output == source:
         raise NazzelError("ملف الإخراج لا يمكن أن يكون هو الملف الأصلي.")
+    if output.exists():
+        raise NazzelError(f"ملف الإخراج موجود بالفعل ولن نكتب فوقه: {output.name}")
 
     command = [str(ffmpeg), "-hide_banner", "-nostdin", "-n", "-i", str(source)]
     max_height = HEIGHT_PRESETS[req.max_height_label]
     if max_height:
-        command += ["-vf", f"scale=-2:min(ih\\,{max_height})"]
+        # الرقم يحدد الضلع القصير: 720x1280 عند 360p تصبح 360x640،
+        # لا 202x360، بينما يبقى الفيديو الأفقي محدود الارتفاع كالمعتاد.
+        command += [
+            "-vf",
+            (
+                f"scale=w='if(gt(iw,ih),-2,min(iw,{max_height}))'"
+                f":h='if(gt(iw,ih),min(ih,{max_height}),-2)'"
+            ),
+        ]
     command += ["-map", "0:v:0", "-map", "0:a?", "-c:v", "libx264", "-preset", "medium"]
 
     if req.target_mb is not None:
@@ -244,6 +262,105 @@ def human_size(size: int) -> str:
         value /= 1024
     return f"{value:.1f} GB"
 
+
+
+@dataclass
+class BatchCompressItem:
+    source: Path
+    output: Path
+    source_size: int
+    status: str = "pending"  # pending/running/success/failed/skipped/cancelled
+    message: str = ""
+    output_size: int | None = None
+
+
+def _natural_sort_key(path: Path) -> tuple[object, ...]:
+    return tuple(
+        int(part) if part.isdigit() else part.lower()
+        for part in re.split(r"(\d+)", path.name)
+    )
+
+
+def collect_video_files(raw_paths: list[str | Path]) -> list[Path]:
+    """Validate, de-duplicate and naturally sort explicitly selected videos."""
+    found: dict[Path, Path] = {}
+    for raw in raw_paths:
+        path = validate_video_file(str(raw))
+        found[path] = path
+    return sorted(found.values(), key=_natural_sort_key)
+
+
+def collect_folder_videos(raw_folder: str | Path) -> list[Path]:
+    """Collect supported videos directly inside an episodes folder."""
+    folder = Path(str(raw_folder)).expanduser()
+    if not folder.is_dir():
+        raise NazzelError("اختر مجلد حلقات موجودًا على الجهاز.")
+    candidates = [
+        child
+        for child in folder.iterdir()
+        if child.is_file()
+        and child.suffix.lower() in VIDEO_EXTENSIONS
+        and not child.stem.lower().endswith("_compressed")
+    ]
+    if not candidates:
+        raise NazzelError("المجلد لا يحتوي ملفات فيديو مدعومة مباشرة بداخله.")
+    return collect_video_files(candidates)
+
+
+def plan_batch_outputs(sources: list[Path], output_dir: Path) -> list[BatchCompressItem]:
+    """Reserve one separate, non-overwriting output path per source."""
+    output_dir = ensure_output_dir(str(output_dir))
+    reserved: set[Path] = set()
+    items: list[BatchCompressItem] = []
+    for source in sources:
+        source = validate_video_file(str(source))
+        candidate = output_dir / f"{source.stem}_compressed.mp4"
+        number = 2
+        while candidate.resolve() in reserved or candidate.exists() or candidate.resolve() == source:
+            candidate = output_dir / f"{source.stem}_compressed ({number}).mp4"
+            number += 1
+            if number >= 10000:
+                raise NazzelError("يوجد عدد كبير جدًا من ملفات الإخراج بنفس الاسم.")
+        output = candidate.resolve()
+        reserved.add(output)
+        items.append(
+            BatchCompressItem(
+                source=source,
+                output=output,
+                source_size=source.stat().st_size,
+            )
+        )
+    return items
+
+
+def format_batch_report(items: list[BatchCompressItem]) -> str:
+    success = [item for item in items if item.status == "success"]
+    failed = [item for item in items if item.status == "failed"]
+    skipped = [item for item in items if item.status == "skipped"]
+    cancelled = [item for item in items if item.status == "cancelled"]
+    before = sum(item.source_size for item in success)
+    after = sum(item.output_size or 0 for item in success)
+    lines = [
+        (
+            f"تقرير ضغط المجموعة: نجح {len(success)} من {len(items)}، "
+            f"فشل {len(failed)}، تخطي {len(skipped)}، إلغاء {len(cancelled)}."
+        )
+    ]
+    if success:
+        saved = before - after
+        percent = (saved / before * 100) if before else 0
+        lines.append(
+            f"حجم الناجح قبل {human_size(before)} ← بعد {human_size(after)} "
+            f"(توفير {human_size(max(saved, 0))}، {percent:.1f}%)."
+        )
+    for item in failed:
+        lines.append(f"فشل وتخطيناه: {item.source.name} — {item.message or 'راجع السجل'}")
+    for item in skipped:
+        lines.append(f"لم يبدأ: {item.source.name}")
+    for item in cancelled:
+        lines.append(f"اتلغى أثناء ضغطه: {item.source.name}")
+    lines.append("الأصول لم تُحذف ولم تُستبدل، وكل ناتج في ملف منفصل.")
+    return "\n".join(lines)
 
 
 def is_telegram_url(url: str) -> bool:
@@ -357,6 +474,19 @@ except Exception:  # pragma: no cover - بيئة بلا واجهة
 
 
 class NazzelApp:
+    # هوية نزّل: بترولي عميق + كريمي + نحاسي، خطوات واضحة من اليمين.
+    BG = "#0b2427"
+    SURFACE = "#12363a"
+    SURFACE_2 = "#173f43"
+    INK = "#f7f1e5"
+    MUTED = "#c7d8d3"
+    ACCENT = "#e09a5a"
+    ACCENT_DARK = "#241a12"
+    TEAL = "#7fd1bd"
+    DANGER = "#ffb4a2"
+    BORDER = "#2b555a"
+    FONT = "Segoe UI"
+
     def __init__(self, root: "tk.Tk") -> None:
         self.root = root
         self.process: subprocess.Popen[str] | None = None
@@ -368,42 +498,104 @@ class NazzelApp:
         self.download_output_dir: Path | None = None
         self.download_before: dict[Path, tuple[int, int]] = {}
         self.download_lines: list[str] = []
+        self.selected_sources: list[Path] = []
+        self.batch_items: list[BatchCompressItem] = []
+        self.batch_index = 0
+        self.batch_active = False
+        self.batch_ffmpeg: Path | None = None
+        self.batch_preset = "متوازن"
+        self.batch_height = "حتى 720p"
+        self.batch_target: float | None = None
+        self.compress_duration: float | None = None
 
         root.title(f"{APP_NAME} {APP_VERSION}")
-        root.geometry("920x700")
-        root.minsize(760, 560)
+        root.geometry("1120x900")
+        root.minsize(940, 720)
+        root.configure(bg=self.BG)
         self._style()
 
-        header = ttk.Frame(root, padding=(22, 18, 22, 8))
-        header.pack(fill="x")
-        ttk.Label(header, text="نزّل", style="Hero.TLabel").pack(anchor="e")
-        ttk.Label(
-            header,
-            text="تنزيل وضغط فيديو محليًا على جهازك — بلا حساب وبلا سيرفر",
-            style="Sub.TLabel",
+        header = tk.Frame(root, bg=self.BG)
+        header.pack(fill="x", padx=24, pady=(8, 2))
+        mark = tk.Canvas(header, width=50, height=50, bg=self.BG, highlightthickness=0)
+        mark.pack(side="right")
+        mark.create_rectangle(2, 2, 48, 48, fill=self.ACCENT, outline="")
+        mark.create_line(25, 11, 25, 31, fill=self.ACCENT_DARK, width=6, capstyle="round")
+        mark.create_line(15, 23, 25, 33, 35, 23, fill=self.ACCENT_DARK, width=6, capstyle="round", joinstyle="round")
+        mark.create_line(14, 40, 36, 40, fill=self.ACCENT_DARK, width=5, capstyle="round")
+        title_box = tk.Frame(header, bg=self.BG)
+        title_box.pack(side="right", padx=(0, 14))
+        tk.Label(
+            title_box, text="نزّل", bg=self.BG, fg=self.INK,
+            font=(self.FONT, 26, "bold"), anchor="e",
         ).pack(anchor="e")
-
-        self.tools_label = ttk.Label(header, text="", style="Tools.TLabel")
-        self.tools_label.pack(anchor="e", pady=(6, 0))
+        tk.Label(
+            title_box,
+            text="نزّل من رابط، أو اضغط فيديو وحلقات على جهازك — بلا حساب وبلا سيرفر",
+            bg=self.BG, fg=self.MUTED, font=(self.FONT, 11), anchor="e",
+        ).pack(anchor="e")
+        meta = tk.Frame(header, bg=self.BG)
+        meta.pack(side="left", anchor="n")
+        tk.Label(
+            meta, text=f"الإصدار {APP_VERSION}", bg=self.SURFACE, fg=self.TEAL,
+            font=(self.FONT, 10, "bold"), padx=12, pady=5,
+        ).pack(anchor="w")
+        self.tools_label = tk.Label(
+            meta, text="", bg=self.BG, fg=self.MUTED,
+            font=(self.FONT, 9), anchor="w", justify="left",
+        )
+        self.tools_label.pack(anchor="w", pady=(6, 0))
         self.refresh_tools_label()
 
         notebook = ttk.Notebook(root)
-        notebook.pack(fill="both", expand=True, padx=18, pady=10)
-        self.download_tab = ttk.Frame(notebook, padding=18)
-        self.compress_tab = ttk.Frame(notebook, padding=18)
-        notebook.add(self.download_tab, text="تنزيل")
-        notebook.add(self.compress_tab, text="ضغط فيديو")
+        notebook.pack(fill="both", expand=True, padx=24, pady=(4, 8))
+        self.download_tab = tk.Frame(notebook, bg=self.BG)
+        self.compress_tab = tk.Frame(notebook, bg=self.BG)
+        # Tk يرتب التبويبات من اليسار؛ نضيف الضغط أولًا ليظهر التنزيل أقصى اليمين في RTL.
+        notebook.add(self.compress_tab, text="  ٢  ضغط فيديو أو حلقات  ")
+        notebook.add(self.download_tab, text="  ١  تنزيل من رابط  ")
+        notebook.select(self.download_tab)
+        self.notebook = notebook
+        self.download_inner, self.download_canvas = self._scrollable_tab(self.download_tab)
+        self.compress_inner, self.compress_canvas = self._scrollable_tab(self.compress_tab)
+        root.bind_all("<MouseWheel>", self._on_mousewheel)
+        root.bind_all("<Button-4>", self._on_mousewheel)
+        root.bind_all("<Button-5>", self._on_mousewheel)
         self._build_download_tab()
         self._build_compress_tab()
 
-        status = ttk.Frame(root, padding=(18, 4, 18, 14))
-        status.pack(fill="x")
-        self.progress = ttk.Progressbar(status, maximum=100)
-        self.progress.pack(fill="x")
-        self.status_label = ttk.Label(status, text="جاهز", style="Sub.TLabel")
-        self.status_label.pack(anchor="e", pady=(6, 2))
-        self.log = tk.Text(status, height=7, wrap="word", font=("Segoe UI", 10))
-        self.log.pack(fill="both", expand=False)
+        status_card = tk.Frame(
+            root, bg=self.SURFACE, highlightbackground=self.BORDER, highlightthickness=1
+        )
+        status_card.pack(fill="x", padx=24, pady=(0, 12))
+        status_head = tk.Frame(status_card, bg=self.SURFACE)
+        status_head.pack(fill="x", padx=16, pady=(6, 0))
+        tk.Label(
+            status_head, text="الحالة الآن", bg=self.SURFACE, fg=self.TEAL,
+            font=(self.FONT, 11, "bold"),
+        ).pack(side="right")
+        self.progress_text = tk.Label(
+            status_head, text="جاهز", bg=self.SURFACE, fg=self.MUTED,
+            font=(self.FONT, 10, "bold"),
+        )
+        self.progress_text.pack(side="left")
+        self.status_label = tk.Label(
+            status_card, text="اختر تبويبًا من فوق وابدأ بالخطوة رقم ١.",
+            bg=self.SURFACE, fg=self.INK, font=(self.FONT, 12, "bold"),
+            anchor="e", justify="right", wraplength=1020,
+        )
+        self.status_label.pack(fill="x", padx=16, pady=(0, 6))
+        self.progress = ttk.Progressbar(status_card, maximum=100)
+        self.progress.pack(fill="x", padx=16)
+        tk.Label(
+            status_card, text="السجل والتقرير", bg=self.SURFACE, fg=self.MUTED,
+            font=(self.FONT, 9, "bold"), anchor="e",
+        ).pack(fill="x", padx=16, pady=(8, 2))
+        self.log = tk.Text(
+            status_card, height=1, wrap="word", font=(self.FONT, 10),
+            bg="#0e2d30", fg=self.INK, insertbackground=self.INK,
+            relief="flat", padx=10, pady=8,
+        )
+        self.log.pack(fill="x", padx=16, pady=(0, 6))
         self.log.configure(state="disabled")
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -415,126 +607,343 @@ class NazzelApp:
             style.theme_use("clam")
         except tk.TclError:
             pass
-        bg, card, ink, accent = "#0d2b2e", "#123a3e", "#f4efe6", "#d99058"
-        self.root.configure(bg=bg)
-        style.configure(".", background=bg, foreground=ink, font=("Segoe UI", 11))
-        style.configure("TFrame", background=bg)
-        style.configure("TLabel", background=bg, foreground=ink)
-        style.configure("Hero.TLabel", font=("Segoe UI", 30, "bold"), foreground=accent)
-        style.configure("Sub.TLabel", foreground="#c9d8d5")
-        style.configure("Tools.TLabel", foreground="#9fd8c9", font=("Segoe UI", 10))
-        style.configure("TNotebook", background=bg, borderwidth=0)
-        style.configure("TNotebook.Tab", padding=(22, 9), font=("Segoe UI", 12, "bold"))
-        style.configure("TButton", padding=(16, 9), font=("Segoe UI", 11, "bold"))
-        style.configure("Accent.TButton", background=accent, foreground="#172126")
-        style.configure("TEntry", fieldbackground=card, foreground=ink, padding=8)
-        style.configure("TCombobox", fieldbackground=card, foreground=ink, padding=6)
+        style.configure(".", background=self.BG, foreground=self.INK, font=(self.FONT, 11))
+        style.configure("TNotebook", background=self.BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
+        style.configure(
+            "TNotebook.Tab", background=self.SURFACE, foreground=self.MUTED,
+            padding=(26, 10), font=(self.FONT, 13, "bold"), borderwidth=0,
+        )
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", self.ACCENT)],
+            foreground=[("selected", self.ACCENT_DARK)],
+        )
+        style.configure(
+            "TCombobox", fieldbackground="#0e2d30", background=self.SURFACE_2,
+            foreground=self.INK, arrowcolor=self.ACCENT, padding=8,
+            font=(self.FONT, 11),
+        )
+        style.map("TCombobox", fieldbackground=[("readonly", "#0e2d30")], foreground=[("readonly", self.INK)])
+        style.configure(
+            "Horizontal.TProgressbar", background=self.ACCENT,
+            troughcolor="#0e2d30", bordercolor=self.BORDER, thickness=14,
+        )
 
     @staticmethod
     def default_output() -> str:
         return str(Path.home() / "Downloads" / "Nazzel")
 
     def refresh_tools_label(self) -> None:
-        yt = "موجود" if find_tool("yt-dlp") else "غير موجود"
-        ff = "موجود" if find_tool("ffmpeg") else "غير موجود"
-        self.tools_label.configure(
-            text=f"الأدوات المحلية: yt-dlp {yt} • FFmpeg {ff} — عند النقص شغّل install-tools.ps1"
+        yt = "جاهز" if find_tool("yt-dlp") else "ناقص"
+        ff = "جاهز" if find_tool("ffmpeg") else "ناقص"
+        self.tools_label.configure(text=f"yt-dlp: {yt}  •  FFmpeg: {ff}")
+
+    def _card(self, parent, step: str, title: str, subtitle: str) -> "tk.Frame":
+        card = tk.Frame(
+            parent, bg=self.SURFACE, highlightbackground=self.BORDER, highlightthickness=1
+        )
+        card.pack(fill="x", pady=(0, 8))
+        head = tk.Frame(card, bg=self.SURFACE)
+        head.pack(fill="x", padx=16, pady=(7, 1))
+        tk.Label(
+            head, text=step, bg=self.ACCENT, fg=self.ACCENT_DARK,
+            font=(self.FONT, 13, "bold"), width=3, pady=3,
+        ).pack(side="right")
+        titles = tk.Frame(head, bg=self.SURFACE)
+        titles.pack(side="right", padx=(0, 12), fill="x", expand=True)
+        tk.Label(
+            titles, text=title, bg=self.SURFACE, fg=self.INK,
+            font=(self.FONT, 14, "bold"), anchor="e",
+        ).pack(anchor="e")
+        tk.Label(
+            titles, text=subtitle, bg=self.SURFACE, fg=self.MUTED,
+            font=(self.FONT, 10), anchor="e", justify="right", wraplength=900,
+        ).pack(anchor="e")
+        body = tk.Frame(card, bg=self.SURFACE)
+        body.pack(fill="x", padx=16, pady=(2, 8))
+        return body
+
+    def _field_label(self, parent, text: str) -> None:
+        tk.Label(
+            parent, text=text, bg=self.SURFACE, fg=self.INK,
+            font=(self.FONT, 11, "bold"), anchor="e",
+        ).pack(fill="x", pady=(4, 5))
+
+    def _hint(self, parent, text: str) -> None:
+        tk.Label(
+            parent, text=text, bg=self.SURFACE, fg=self.MUTED,
+            font=(self.FONT, 9), anchor="e", justify="right", wraplength=980,
+        ).pack(fill="x", pady=(6, 0))
+
+    def _button(self, parent, text: str, command, primary: bool = False, width: int | None = None):
+        button = tk.Button(
+            parent, text=text, command=command,
+            bg=self.ACCENT if primary else self.SURFACE_2,
+            fg=self.ACCENT_DARK if primary else self.INK,
+            activebackground="#eda76f" if primary else "#205057",
+            activeforeground=self.ACCENT_DARK if primary else self.INK,
+            disabledforeground="#8aa39e",
+            font=(self.FONT, 12 if primary else 11, "bold"),
+            relief="flat", bd=0, padx=18, pady=7, cursor="hand2",
+            width=width,
+        )
+        return button
+
+    def _entry(self, parent, variable) -> "tk.Entry":
+        return tk.Entry(
+            parent, textvariable=variable, bg="#0e2d30", fg=self.INK,
+            insertbackground=self.INK, relief="flat", font=(self.FONT, 11),
+            justify="left",
         )
 
-    def _row(self, parent, label: str) -> ttk.Frame:
-        ttk.Label(parent, text=label).pack(anchor="e", pady=(10, 4))
-        row = ttk.Frame(parent)
-        row.pack(fill="x")
-        return row
+    def _scrollable_tab(self, tab):
+        canvas = tk.Canvas(tab, bg=self.BG, highlightthickness=0, bd=0)
+        scrollbar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="left", fill="y")
+        canvas.pack(side="right", fill="both", expand=True)
+        inner = tk.Frame(canvas, bg=self.BG)
+        window = canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind(
+            "<Configure>",
+            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
+        )
+        canvas.bind(
+            "<Configure>",
+            lambda event: canvas.itemconfigure(window, width=event.width),
+        )
+        return inner, canvas
+
+    def _on_mousewheel(self, event) -> None:
+        try:
+            selected = self.notebook.select()
+        except Exception:
+            return
+        canvas = self.download_canvas if selected == str(self.download_tab) else self.compress_canvas
+        if getattr(event, "num", None) == 4:
+            delta = -1
+        elif getattr(event, "num", None) == 5:
+            delta = 1
+        else:
+            delta = -1 if event.delta > 0 else 1
+        canvas.yview_scroll(delta, "units")
+
 
     def _build_download_tab(self) -> None:
-        tab = self.download_tab
-        ttk.Label(tab, text="الصق الرابط، اختر الجودة، ثم نزّل. نزّل ما تملك حق تنزيله فقط.").pack(anchor="e")
-        row = self._row(tab, "رابط الفيديو أو الصوت")
-        self.url_var = tk.StringVar()
-        ttk.Entry(row, textvariable=self.url_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="لصق", command=self.paste_url).pack(side="right", padx=(8, 0))
+        inner = self.download_inner
+        inner.configure(padx=2, pady=8)
 
-        row = self._row(tab, "مجلد الحفظ")
+        body = self._card(
+            inner, "١", "الصق رابط الفيديو",
+            "يوتيوب أو منشور تيليجرام عام. الروابط الخاصة والدعوة تُرفض لحمايتك.",
+        )
+        row = tk.Frame(body, bg=self.SURFACE)
+        row.pack(fill="x")
+        self.url_var = tk.StringVar()
+        self._entry(row, self.url_var).pack(side="left", fill="x", expand=True, ipady=9)
+        self._button(row, "لصق الرابط", self.paste_url).pack(side="right", padx=(10, 0))
+
+        body = self._card(
+            inner, "٢", "اختر مكان الحفظ والجودة",
+            "الجودة الأقل تنزّل أسرع وتستهلك إنترنت أقل. 360p مناسبة للحلقات الطويلة.",
+        )
+        columns = tk.Frame(body, bg=self.SURFACE)
+        columns.pack(fill="x")
+        save_box = tk.Frame(columns, bg=self.SURFACE)
+        save_box.pack(side="right", fill="x", expand=True, padx=(14, 0))
+        self._field_label(save_box, "هيتحفظ فين؟")
+        row = tk.Frame(save_box, bg=self.SURFACE)
+        row.pack(fill="x")
         self.download_dir_var = tk.StringVar(value=self.default_output())
-        ttk.Entry(row, textvariable=self.download_dir_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="اختيار", command=lambda: self.choose_dir(self.download_dir_var)).pack(
+        self._entry(row, self.download_dir_var).pack(side="left", fill="x", expand=True, ipady=8)
+        self._button(row, "اختيار مجلد", lambda: self.choose_dir(self.download_dir_var)).pack(
             side="right", padx=(8, 0)
         )
-
-        row = self._row(tab, "الجودة")
+        quality_box = tk.Frame(columns, bg=self.SURFACE, width=300)
+        quality_box.pack(side="left", fill="x")
+        self._field_label(quality_box, "جودة التنزيل")
         self.quality_var = tk.StringVar(value="حتى 720p")
-        ttk.Combobox(row, textvariable=self.quality_var, values=list(QUALITY_FORMATS), state="readonly").pack(
-            side="right", fill="x", expand=True
-        )
+        ttk.Combobox(
+            quality_box, textvariable=self.quality_var,
+            values=list(QUALITY_FORMATS), state="readonly", width=24,
+        ).pack(fill="x", ipady=5)
 
-        actions = ttk.Frame(tab)
-        actions.pack(fill="x", pady=22)
-        self.download_button = ttk.Button(actions, text="ابدأ التنزيل", style="Accent.TButton", command=self.start_download)
+        body = self._card(
+            inner, "٣", "ابدأ التنزيل",
+            "هتشوف التقدم تحت. لو تيليجرام لم يعرض ملفًا، هنقول السبب والحل بدل نجاح كاذب.",
+        )
+        actions = tk.Frame(body, bg=self.SURFACE)
+        actions.pack(fill="x")
+        self.download_button = self._button(actions, "ابدأ التنزيل الآن", self.start_download, primary=True)
         self.download_button.pack(side="right")
-        self.cancel_button = ttk.Button(actions, text="إلغاء", command=self.cancel, state="disabled")
+        self.cancel_button = self._button(actions, "إلغاء", self.cancel)
         self.cancel_button.pack(side="right", padx=(0, 10))
+        self.cancel_button.configure(state="disabled")
+        tk.Label(
+            actions, text="نزّل فقط ما تملك حق تنزيله.",
+            bg=self.SURFACE, fg=self.MUTED, font=(self.FONT, 10),
+        ).pack(side="left")
 
     def _build_compress_tab(self) -> None:
-        tab = self.compress_tab
-        ttk.Label(tab, text="اختر فيديو من جهازك. الضغط محلي، والأصل لا يُحذف ولا يُستبدل.").pack(anchor="e")
-        row = self._row(tab, "ملف الفيديو")
-        self.source_var = tk.StringVar()
-        ttk.Entry(row, textvariable=self.source_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="اختيار ملف", command=self.choose_video).pack(side="right", padx=(8, 0))
-        self.source_info = ttk.Label(tab, text="", style="Sub.TLabel")
-        self.source_info.pack(anchor="e", pady=(4, 0))
+        inner = self.compress_inner
+        inner.configure(padx=2, pady=8)
 
-        row = self._row(tab, "مجلد الحفظ")
+        body = self._card(
+            inner, "١", "اختر فيديو واحد أو حلقات كثيرة",
+            "الأصل لا يُحذف ولا يُستبدل. كل حلقة هتطلع في ملف مضغوط منفصل.",
+        )
+        choices = tk.Frame(body, bg=self.SURFACE)
+        choices.pack(fill="x")
+        self._button(choices, "ملف واحد", self.choose_video).pack(side="right")
+        self._button(choices, "عدة ملفات", self.choose_videos).pack(side="right", padx=(0, 10))
+        self._button(choices, "مجلد حلقات كامل", self.choose_episode_folder, primary=True).pack(
+            side="right", padx=(0, 10)
+        )
+        self._button(choices, "مسح الاختيار", self.clear_sources).pack(side="left")
+        self.source_var = tk.StringVar()
+        self.selection_info = tk.Label(
+            body,
+            text="لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",
+            bg="#0e2d30", fg=self.TEAL, font=(self.FONT, 11, "bold"),
+            anchor="e", justify="right", padx=12, pady=9,
+        )
+        self.selection_info.pack(fill="x", pady=(12, 6))
+        self.source_list = tk.Listbox(
+            body, height=2, bg="#0e2d30", fg=self.INK,
+            selectbackground=self.ACCENT, selectforeground=self.ACCENT_DARK,
+            relief="flat", font=(self.FONT, 10), activestyle="none",
+        )
+        self.source_list.pack(fill="x")
+
+        body = self._card(
+            inner, "٢", "اختر جودة واحدة لكل الحلقات",
+            "360p أصغر حجمًا ومناسبة للموبايل؛ 720p أوضح. الحجم المستهدف اختياري ولكل ملف.",
+        )
+        columns = tk.Frame(body, bg=self.SURFACE)
+        columns.pack(fill="x")
+        preset_box = tk.Frame(columns, bg=self.SURFACE)
+        preset_box.pack(side="right", fill="x", expand=True, padx=(12, 0))
+        self._field_label(preset_box, "توازن الجودة والحجم")
+        self.preset_var = tk.StringVar(value="متوازن")
+        ttk.Combobox(
+            preset_box, textvariable=self.preset_var,
+            values=list(CRF_PRESETS), state="readonly",
+        ).pack(fill="x", ipady=5)
+        height_box = tk.Frame(columns, bg=self.SURFACE)
+        height_box.pack(side="right", fill="x", expand=True, padx=(12, 0))
+        self._field_label(height_box, "أقصى دقة")
+        self.height_var = tk.StringVar(value="حتى 720p")
+        ttk.Combobox(
+            height_box, textvariable=self.height_var,
+            values=list(HEIGHT_PRESETS), state="readonly",
+        ).pack(fill="x", ipady=5)
+        target_box = tk.Frame(columns, bg=self.SURFACE)
+        target_box.pack(side="left", fill="x", expand=True)
+        self._field_label(target_box, "حجم مستهدف MB لكل ملف (اختياري)")
+        self.target_var = tk.StringVar()
+        self._entry(target_box, self.target_var).pack(fill="x", ipady=8)
+
+        body = self._card(
+            inner, "٣", "اختر مكان الحفظ وابدأ",
+            "هنضغط ملفًا بعد ملف، ولو واحد فشل هنكمل الباقي ونعرض تقريرًا في النهاية.",
+        )
+        row = tk.Frame(body, bg=self.SURFACE)
+        row.pack(fill="x")
         self.compress_dir_var = tk.StringVar(value=self.default_output())
-        ttk.Entry(row, textvariable=self.compress_dir_var).pack(side="left", fill="x", expand=True)
-        ttk.Button(row, text="اختيار", command=lambda: self.choose_dir(self.compress_dir_var)).pack(
+        self._entry(row, self.compress_dir_var).pack(side="left", fill="x", expand=True, ipady=8)
+        self._button(row, "اختيار مجلد الحفظ", lambda: self.choose_dir(self.compress_dir_var)).pack(
             side="right", padx=(8, 0)
         )
-
-        choices = ttk.Frame(tab)
-        choices.pack(fill="x", pady=(12, 0))
-        ttk.Label(choices, text="الجودة").pack(side="right")
-        self.preset_var = tk.StringVar(value="متوازن")
-        ttk.Combobox(choices, textvariable=self.preset_var, values=list(CRF_PRESETS), state="readonly", width=16).pack(
-            side="right", padx=(8, 18)
-        )
-        ttk.Label(choices, text="الدقة").pack(side="right")
-        self.height_var = tk.StringVar(value="حتى 720p")
-        ttk.Combobox(choices, textvariable=self.height_var, values=list(HEIGHT_PRESETS), state="readonly", width=16).pack(
-            side="right", padx=(8, 18)
-        )
-        ttk.Label(choices, text="حجم مستهدف MB (اختياري)").pack(side="right")
-        self.target_var = tk.StringVar()
-        ttk.Entry(choices, textvariable=self.target_var, width=10).pack(side="right", padx=(8, 0))
-
-        actions = ttk.Frame(tab)
-        actions.pack(fill="x", pady=22)
-        self.compress_button = ttk.Button(actions, text="ابدأ الضغط", style="Accent.TButton", command=self.start_compress)
+        actions = tk.Frame(body, bg=self.SURFACE)
+        actions.pack(fill="x", pady=(12, 0))
+        self.compress_button = self._button(actions, "ابدأ الضغط", self.start_compress, primary=True)
         self.compress_button.pack(side="right")
-        self.cancel_button2 = ttk.Button(actions, text="إلغاء", command=self.cancel, state="disabled")
+        self.cancel_button2 = self._button(actions, "إلغاء المجموعة", self.cancel)
         self.cancel_button2.pack(side="right", padx=(0, 10))
+        self.cancel_button2.configure(state="disabled")
 
     def paste_url(self) -> None:
         try:
             self.url_var.set(self.root.clipboard_get().strip())
+            self.set_status("اتلصق الرابط. راجع الجودة ومكان الحفظ، ثم اضغط «ابدأ التنزيل الآن».", "info")
         except tk.TclError:
-            messagebox.showinfo(APP_NAME, "الحافظة فارغة.")
+            messagebox.showinfo(APP_NAME, "الحافظة فارغة. انسخ رابط الفيديو أولًا ثم اضغط لصق.")
 
     def choose_dir(self, variable: "tk.StringVar") -> None:
         chosen = filedialog.askdirectory(initialdir=variable.get() or str(Path.home()))
         if chosen:
             variable.set(chosen)
 
+    def _set_sources(self, sources: list[Path], description: str) -> None:
+        self.selected_sources = sources
+        self.source_var.set(str(sources[0]) if sources else "")
+        self.source_list.delete(0, "end")
+        total = 0
+        for index, source in enumerate(sources, 1):
+            size = source.stat().st_size
+            total += size
+            self.source_list.insert("end", f"{index}. {source.name}  —  {human_size(size)}")
+        if sources:
+            self.selection_info.configure(
+                text=f"تم اختيار {len(sources)} ملف ({description}) • الحجم الكلي {human_size(total)}",
+                fg=self.TEAL,
+            )
+            self.compress_button.configure(
+                text=f"ابدأ ضغط {len(sources)} ملف" if len(sources) > 1 else "ابدأ ضغط الملف"
+            )
+            self.set_status(
+                f"اخترت {len(sources)} ملف. دلوقتي اختر الجودة في الخطوة ٢ ومكان الحفظ في الخطوة ٣.",
+                "info",
+            )
+        else:
+            self.selection_info.configure(
+                text="لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",
+                fg=self.TEAL,
+            )
+            self.compress_button.configure(text="ابدأ الضغط")
+
     def choose_video(self) -> None:
         chosen = filedialog.askopenfilename(
-            title="اختر فيديو",
+            title="اختر فيديو واحدًا",
             filetypes=[("ملفات فيديو", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.wmv"), ("كل الملفات", "*.*")],
         )
         if chosen:
-            self.source_var.set(chosen)
-            path = Path(chosen)
-            self.source_info.configure(text=f"الحجم الأصلي: {human_size(path.stat().st_size)}")
+            try:
+                self._set_sources(collect_video_files([chosen]), "ملف واحد")
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, str(exc))
+
+    def choose_videos(self) -> None:
+        chosen = filedialog.askopenfilenames(
+            title="اختر عدة فيديوهات أو حلقات",
+            filetypes=[("ملفات فيديو", "*.mp4 *.mkv *.mov *.webm *.avi *.m4v *.wmv"), ("كل الملفات", "*.*")],
+        )
+        if chosen:
+            try:
+                self._set_sources(collect_video_files(list(chosen)), "اختيار متعدد")
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, str(exc))
+
+    def choose_episode_folder(self) -> None:
+        chosen = filedialog.askdirectory(title="اختر مجلد الحلقات")
+        if chosen:
+            try:
+                self._set_sources(collect_folder_videos(chosen), "مجلد حلقات")
+            except Exception as exc:
+                messagebox.showerror(APP_NAME, str(exc))
+
+    def clear_sources(self) -> None:
+        self._set_sources([], "")
+        self.set_status("اتمسح الاختيار. اختر ملفًا أو عدة ملفات أو مجلد حلقات من الخطوة ١.", "info")
+
+    def set_status(self, message: str, kind: str = "info") -> None:
+        colors = {
+            "info": self.INK,
+            "success": self.TEAL,
+            "error": self.DANGER,
+            "working": self.ACCENT,
+        }
+        self.status_label.configure(text=message, fg=colors.get(kind, self.INK))
 
     def set_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
@@ -558,6 +967,7 @@ class NazzelApp:
         self.log.see("end")
         self.log.configure(state="disabled")
 
+
     def start_download(self) -> None:
         try:
             yt_dlp = find_tool("yt-dlp")
@@ -570,6 +980,7 @@ class NazzelApp:
             )
             command = build_download_command(request, yt_dlp, find_tool("ffmpeg"))
         except Exception as exc:
+            self.set_status(str(exc), "error")
             messagebox.showerror(APP_NAME, str(exc))
             return
         self.current_output = None
@@ -586,36 +997,123 @@ class NazzelApp:
             ffmpeg = find_tool("ffmpeg")
             if ffmpeg is None:
                 raise NazzelError("FFmpeg غير موجود. شغّل install-tools.ps1 بجانب البرنامج ثم افتحه من جديد.")
-            source = validate_video_file(self.source_var.get())
+            sources = self.selected_sources
+            if not sources and self.source_var.get().strip():
+                sources = collect_video_files([self.source_var.get()])
+            if not sources:
+                raise NazzelError(
+                    "لسه ما اخترتش فيديو. من الخطوة ١ اختر «ملف واحد» أو «عدة ملفات» أو «مجلد حلقات كامل»."
+                )
+            # إعادة تحقق قبل البدء لو ملف اتنقل أو اتحذف بعد الاختيار.
+            sources = collect_video_files(sources)
             target_text = self.target_var.get().strip()
             target = float(target_text) if target_text else None
-            duration = probe_duration_seconds(find_tool("ffprobe"), source) if target else None
-            request = CompressRequest(
-                source=source,
-                output_dir=ensure_output_dir(self.compress_dir_var.get()),
-                preset=self.preset_var.get(),
-                max_height_label=self.height_var.get(),
-                target_mb=target,
-            )
-            command, output = build_compress_command(request, ffmpeg, duration)
-            self.current_output = output
-            self.source_size = source.stat().st_size
-            self.compress_duration = duration or probe_duration_seconds(find_tool("ffprobe"), source)
+            if target is not None and target <= 0:
+                raise NazzelError("الحجم المستهدف لازم يكون أكبر من صفر، أو اتركه فارغًا.")
+            output_dir = ensure_output_dir(self.compress_dir_var.get())
+            self.batch_items = plan_batch_outputs(sources, output_dir)
+            self.batch_index = 0
+            self.batch_active = True
+            self.batch_ffmpeg = ffmpeg
+            self.batch_preset = self.preset_var.get()
+            self.batch_height = self.height_var.get()
+            self.batch_target = target
             self.cancelled = False
         except Exception as exc:
+            self.batch_active = False
+            self.set_status(str(exc), "error")
             messagebox.showerror(APP_NAME, str(exc))
             return
-        self.run_command(command, "compress", f"بدأ ضغط {source.name} ({human_size(self.source_size or 0)})")
+        self.set_running(True)
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=0)
+        self.progress_text.configure(text=f"٠ من {len(self.batch_items)}")
+        self.log_line(
+            f"بدأ ضغط مجموعة: {len(self.batch_items)} ملف، جودة {self.batch_preset}، "
+            f"دقة {self.batch_height}. الأصول لن تُمس."
+        )
+        self._start_next_batch_item()
+
+    def _finish_batch(self) -> None:
+        self.batch_active = False
+        self.set_running(False)
+        self.refresh_tools_label()
+        report = format_batch_report(self.batch_items)
+        success = sum(1 for item in self.batch_items if item.status == "success")
+        failed = sum(1 for item in self.batch_items if item.status == "failed")
+        self.progress.stop()
+        self.progress.configure(mode="determinate", value=100 if success else 0)
+        self.progress_text.configure(text=f"خلص {success} من {len(self.batch_items)}")
+        self.set_status(
+            f"خلصت المجموعة: نجح {success} من {len(self.batch_items)}"
+            + (f"، وفشل {failed} وتخطيناهم. التقرير الكامل تحت." if failed else ". التقرير الكامل تحت."),
+            "success" if success and not failed else "error" if not success else "info",
+        )
+        for line in report.splitlines():
+            self.log_line(line)
+        messagebox.showinfo(APP_NAME, report)
+        self.cancelled = False
+
+    def _start_next_batch_item(self) -> None:
+        while self.batch_index < len(self.batch_items):
+            item = self.batch_items[self.batch_index]
+            item.status = "running"
+            try:
+                assert self.batch_ffmpeg is not None
+                duration = probe_duration_seconds(find_tool("ffprobe"), item.source)
+                if self.batch_target is not None and not duration:
+                    raise NazzelError("مدة الفيديو غير معروفة، فلا يمكن حساب الحجم المستهدف لهذا الملف.")
+                request = CompressRequest(
+                    source=item.source,
+                    output_dir=item.output.parent,
+                    preset=self.batch_preset,
+                    max_height_label=self.batch_height,
+                    target_mb=self.batch_target,
+                )
+                command, output = build_compress_command(
+                    request, self.batch_ffmpeg, duration, planned_output=item.output
+                )
+            except Exception as exc:
+                item.status = "failed"
+                item.message = str(exc)
+                self.log_line(f"فشل وتخطيناه: {item.source.name} — {exc}")
+                self.batch_index += 1
+                continue
+            self.current_output = output
+            self.source_size = item.source_size
+            self.compress_duration = duration
+            total = len(self.batch_items)
+            overall = self.batch_index / total * 100
+            self.progress.stop()
+            self.progress.configure(mode="determinate", value=overall)
+            self.progress_text.configure(text=f"ملف {self.batch_index + 1} من {total} • الإجمالي {overall:.0f}%")
+            self.set_status(
+                f"جاري ضغط ملف {self.batch_index + 1} من {total}: {item.source.name} "
+                f"({human_size(item.source_size)})",
+                "working",
+            )
+            self.log_line(
+                f"[{self.batch_index + 1}/{total}] بدأ ضغط {item.source.name} "
+                f"({human_size(item.source_size)}) ← {item.output.name}"
+            )
+            self.process = None
+            self.run_command(command, "compress", f"جاري ضغط {item.source.name}")
+            return
+        self._finish_batch()
+
 
     def run_command(self, command: list[str], kind: str, message: str) -> None:
-        if self.process is not None:
-            messagebox.showinfo(APP_NAME, "في عملية شغالة بالفعل.")
+        if self.process is not None and self.process.poll() is None:
+            messagebox.showinfo(APP_NAME, "في عملية شغالة بالفعل. استناها تخلص أو اضغط إلغاء.")
             return
+        self.process = None
         self.set_running(True)
-        self.progress.configure(mode="indeterminate")
-        self.progress.start(12)
-        self.status_label.configure(text=message)
-        self.log_line(message)
+        if kind == "download":
+            self.progress.configure(mode="indeterminate")
+            self.progress.start(12)
+            self.progress_text.configure(text="جاري التنزيل…")
+            self.set_status(message, "working")
+            self.log_line(message)
         threading.Thread(target=self._worker, args=(command, kind), daemon=True).start()
 
     def _worker(self, command: list[str], kind: str) -> None:
@@ -650,9 +1148,21 @@ class NazzelApp:
                     kind, code = payload  # type: ignore[misc]
                     self.handle_done(kind, code)
                 elif event == "error":
-                    self.set_running(False)
-                    self.status_label.configure(text="تعذر تشغيل الأداة")
-                    messagebox.showerror(APP_NAME, str(payload))
+                    if self.batch_active and self.batch_index < len(self.batch_items):
+                        item = self.batch_items[self.batch_index]
+                        item.status = "failed"
+                        item.message = f"تعذر تشغيل FFmpeg: {payload}"
+                        self.log_line(f"فشل وتخطيناه: {item.source.name} — {item.message}")
+                        self.batch_index += 1
+                        self.process = None
+                        self._start_next_batch_item()
+                    else:
+                        self.set_running(False)
+                        self.progress.stop()
+                        self.progress.configure(mode="determinate", value=0)
+                        self.progress_text.configure(text="حدث خطأ")
+                        self.set_status(f"تعذر تشغيل الأداة: {payload}", "error")
+                        messagebox.showerror(APP_NAME, str(payload))
         except queue.Empty:
             pass
         self.root.after(100, self.poll_events)
@@ -666,47 +1176,79 @@ class NazzelApp:
             if percent is not None:
                 self.progress.stop()
                 self.progress.configure(mode="determinate", value=percent)
-                self.status_label.configure(text=f"جاري التنزيل… {percent:.1f}%")
+                self.progress_text.configure(text=f"{percent:.0f}%")
+                self.set_status(f"جاري التنزيل… {percent:.1f}%", "working")
             self.log_line(line)
         else:
             if line.startswith("out_time_ms=") and getattr(self, "compress_duration", None):
                 try:
                     seconds = int(line.split("=", 1)[1]) / 1_000_000
                     percent = min(100.0, seconds / float(self.compress_duration) * 100)
+                    total = max(len(self.batch_items), 1)
+                    overall = (self.batch_index + percent / 100) / total * 100
+                    item = self.batch_items[self.batch_index] if self.batch_items else None
                     self.progress.stop()
-                    self.progress.configure(mode="determinate", value=percent)
-                    self.status_label.configure(text=f"جاري الضغط… {percent:.1f}%")
+                    self.progress.configure(mode="determinate", value=overall)
+                    self.progress_text.configure(
+                        text=f"ملف {self.batch_index + 1} من {total} • الإجمالي {overall:.0f}%"
+                    )
+                    self.set_status(
+                        f"جاري ضغط ملف {self.batch_index + 1} من {total}: "
+                        f"{item.source.name if item else ''} — {percent:.0f}%",
+                        "working",
+                    )
                 except (ValueError, ZeroDivisionError):
                     pass
             elif not line.startswith(("frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "dup_frames=", "drop_frames=", "speed=", "progress=")):
                 self.log_line(line)
 
     def handle_done(self, kind: str, code: int) -> None:
+        was_cancelled = bool(getattr(self, "cancelled", False))
+        self.process = None
+        if kind == "compress" and self.batch_active:
+            item = self.batch_items[self.batch_index]
+            if was_cancelled:
+                item.status = "cancelled"
+                item.message = "اتلغى بطلبك"
+                for remaining in self.batch_items[self.batch_index + 1:]:
+                    if remaining.status == "pending":
+                        remaining.status = "skipped"
+                        remaining.message = "لم يبدأ بسبب الإلغاء"
+                self.log_line(f"اتلغت المجموعة أثناء ضغط {item.source.name}")
+                self._finish_batch()
+                return
+            if code == 0 and item.output.exists() and item.output.stat().st_size > 0:
+                item.status = "success"
+                item.output_size = item.output.stat().st_size
+                item.message = "تم"
+                self.log_line(
+                    f"نجح [{self.batch_index + 1}/{len(self.batch_items)}] {item.source.name}: "
+                    f"{human_size(item.source_size)} ← {human_size(item.output_size)} • {item.output.name}"
+                )
+            elif code == 0:
+                item.status = "failed"
+                item.message = "FFmpeg انتهى دون رمز خطأ لكن لم ينتج ملفًا"
+                self.log_line(f"فشل وتخطيناه: {item.source.name} — {item.message}")
+            else:
+                item.status = "failed"
+                item.message = f"FFmpeg وقف برمز {code}"
+                self.log_line(f"فشل وتخطيناه: {item.source.name} — {item.message}")
+            self.batch_index += 1
+            self._start_next_batch_item()
+            return
+
         self.set_running(False)
         self.refresh_tools_label()
-        was_cancelled = bool(getattr(self, "cancelled", False))
+        self.progress.stop()
         if was_cancelled:
             self.progress.configure(mode="determinate", value=0)
-            self.status_label.configure(text="اتلغت العملية")
+            self.progress_text.configure(text="اتلغت")
+            self.set_status("اتلغت العملية بطلبك.", "info")
             self.log_line("اتلغت العملية بطلبك")
         elif kind == "compress":
-            if code == 0 and self.current_output and self.current_output.exists() and self.current_output.stat().st_size > 0:
-                self.progress.configure(mode="determinate", value=100)
-                new_size = self.current_output.stat().st_size
-                old = human_size(self.source_size or 0)
-                self.status_label.configure(
-                    text=f"خلص الضغط: {old} ← {human_size(new_size)} • {self.current_output}"
-                )
-                self.log_line(f"تم الحفظ في {self.current_output}")
-            elif code == 0:
-                self.progress.configure(mode="determinate", value=0)
-                message = "ما اتعملش ملف مضغوط رغم انتهاء FFmpeg دون رمز خطأ؛ راجع السجل وجرّب مجلد حفظ آخر."
-                self.status_label.configure(text=message)
-                self.log_line(message)
-            else:
-                self.progress.configure(mode="determinate", value=0)
-                self.status_label.configure(text=f"الأداة وقفت برمز {code}; راجع السجل")
-                self.log_line(f"انتهت الأداة برمز {code}")
+            # مسار احتياطي لو وصل حدث ضغط خارج مجموعة.
+            self.progress.configure(mode="determinate", value=0)
+            self.set_status("انتهى الضغط دون مجموعة نشطة؛ راجع السجل.", "error")
         else:
             output_dir = self.download_output_dir or Path(self.download_dir_var.get()).expanduser()
             success, message, saved = classify_download_result(
@@ -718,17 +1260,23 @@ class NazzelApp:
                 self.download_lines,
             )
             self.progress.configure(mode="determinate", value=100 if success else 0)
-            self.status_label.configure(text=message)
+            self.progress_text.configure(text="خلص" if success else "ما نزلش ملف")
+            self.set_status(message, "success" if success else "error")
             self.log_line(message)
             if success and saved is not None:
                 self.log_line(f"تم الحفظ في {saved}")
         self.cancelled = False
 
     def cancel(self) -> None:
-        if self.process is not None:
+        if self.process is not None and self.process.poll() is None:
             self.cancelled = True
             self.process.terminate()
-            self.status_label.configure(text="جاري الإلغاء…")
+            self.progress_text.configure(text="جاري الإلغاء…")
+            self.set_status("جاري إلغاء العملية الحالية…", "working")
+        elif self.batch_active:
+            self.cancelled = True
+            self.set_status("جاري إلغاء المجموعة…", "working")
+
 
     def on_close(self) -> None:
         if self.process is not None:

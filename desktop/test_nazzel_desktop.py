@@ -143,6 +143,54 @@ class ValidationTests(unittest.TestCase):
             self.assertIsNone(saved)
             self.assertIn("اتلغت", message)
 
+    def test_360p_exists_for_download_and_compress(self):
+        self.assertIn("height<=360", app.QUALITY_FORMATS["حتى 360p"])
+        self.assertEqual(app.HEIGHT_PRESETS["حتى 360p"], 360)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "episode.mp4"
+            source.write_bytes(b"video")
+            command, _output = app.build_compress_command(
+                app.CompressRequest(source, Path(tmp), "متوازن", "حتى 360p"),
+                Path("ffmpeg.exe"), None,
+            )
+            scale = command[command.index("-vf") + 1]
+            self.assertIn("min(iw,360)", scale)
+            self.assertIn("min(ih,360)", scale)
+
+    def test_folder_collection_sorts_episodes_and_skips_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for name in ["episode 10.mp4", "episode 2.mp4", "episode 1.mp4", "episode 1_compressed.mp4", "notes.txt"]:
+                (folder / name).write_bytes(b"x")
+            found = app.collect_folder_videos(folder)
+            self.assertEqual([item.name for item in found], ["episode 1.mp4", "episode 2.mp4", "episode 10.mp4"])
+
+    def test_batch_outputs_are_separate_and_never_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first_dir = root / "a"; second_dir = root / "b"; output = root / "out"
+            first_dir.mkdir(); second_dir.mkdir(); output.mkdir()
+            first = first_dir / "episode.mp4"; second = second_dir / "episode.mp4"
+            first.write_bytes(b"1234"); second.write_bytes(b"123456")
+            (output / "episode_compressed.mp4").write_bytes(b"old")
+            items = app.plan_batch_outputs([first, second], output)
+            self.assertEqual(len({item.output for item in items}), 2)
+            self.assertNotIn((output / "episode_compressed.mp4").resolve(), {item.output for item in items})
+            self.assertTrue(all(item.output != item.source for item in items))
+            self.assertEqual(first.read_bytes(), b"1234")
+            self.assertEqual(second.read_bytes(), b"123456")
+
+    def test_batch_report_counts_failures_and_sizes(self):
+        items = [
+            app.BatchCompressItem(Path("one.mp4"), Path("one_compressed.mp4"), 1000, "success", "تم", 400),
+            app.BatchCompressItem(Path("two.mp4"), Path("two_compressed.mp4"), 2000, "failed", "ملف تالف"),
+            app.BatchCompressItem(Path("three.mp4"), Path("three_compressed.mp4"), 3000, "skipped", "لم يبدأ"),
+        ]
+        report = app.format_batch_report(items)
+        self.assertIn("نجح 1 من 3", report)
+        self.assertIn("فشل وتخطيناه: two.mp4", report)
+        self.assertIn("الأصول لم تُحذف", report)
+
 
 if __name__ == "__main__":
     unittest.main()
