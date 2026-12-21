@@ -1,0 +1,113 @@
+name: Build Nazzel Desktop
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - "desktop/**"
+      - ".github/workflows/build-desktop.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nazzel-desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test and build one Windows package
+        shell: pwsh
+        working-directory: desktop
+        run: .\build-windows.ps1 -InstallTools -Python python
+
+      - name: Verify single executable, tools, and create ZIP
+        id: pkg
+        shell: pwsh
+        run: |
+          $package = "desktop/dist/NazzelDesktop-Windows"
+          $required = @(
+            "$package/NazzelDesktop.exe",
+            "$package/tools/yt-dlp.exe",
+            "$package/tools/ffmpeg.exe",
+            "$package/tools/ffprobe.exe",
+            "$package/THIRD_PARTY_NOTICES.md",
+            "$package/README.md"
+          )
+          foreach ($file in $required) {
+            if (-not (Test-Path $file)) { throw "Missing $file" }
+          }
+          $exeCount = @(Get-ChildItem $package -Filter "*.exe" -File).Count
+          if ($exeCount -ne 1) { throw "Expected one app executable, found $exeCount" }
+          $verLine = Select-String -Path "desktop/nazzel_desktop.py" -Pattern '^APP_VERSION\s*=\s*"([^"]+)"' | Select-Object -First 1
+          $ver = if ($verLine) { $verLine.Matches[0].Groups[1].Value } else { "0.1.0" }
+          $zipName = "NazzelDesktop-$ver-windows-x64.zip"
+          $zipPath = "desktop/dist/$zipName"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path "$package/*" -DestinationPath $zipPath -CompressionLevel Optimal
+          $bytes = (Get-Item $zipPath).Length
+          $sha = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "zip_path=$zipPath" >> $env:GITHUB_OUTPUT
+          "size_bytes=$bytes" >> $env:GITHUB_OUTPUT
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+          Write-Host "ZIP READY: $zipPath ($bytes bytes) SHA256=$sha"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nazzel-desktop-windows
+          path: ${{ steps.pkg.outputs.zip_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Desktop prerelease
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.pkg.outputs.version }}
+          ZIP_NAME: ${{ steps.pkg.outputs.zip_name }}
+          ZIP_PATH: ${{ steps.pkg.outputs.zip_path }}
+          SIZE_BYTES: ${{ steps.pkg.outputs.size_bytes }}
+          SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          $tag = "desktop-v$VERSION"
+          $mb = [math]::Round([double]$env:SIZE_BYTES / 1048576.0, 2)
+          $title = "نزّل Desktop v$env:VERSION (Windows x64 — نسخة تجريبية)"
+          $notesFile = Join-Path $env:RUNNER_TEMP "desktop-release-notes.md"
+          $lines = @(
+            '> ⚠️ **نسخة تجريبية (prerelease) لويندوز 64-bit** — تحتوي على `NazzelDesktop.exe` وأدوات `yt-dlp.exe` و`ffmpeg.exe` و`ffprobe.exe` (متحقق من بصماتها SHA-256 أثناء البناء).',
+            '',
+            "- الملف: ``$env:ZIP_NAME`` ($mb MB / $env:SIZE_BYTES bytes)",
+            "- SHA-256: ``$env:SHA256``",
+            '- الكوميت: `${{ github.sha }}`',
+            '- التشغيل: فك الضغط في مجلد عادي ثم شغّل `NazzelDesktop.exe`.',
+            '- التراخيص: راجع `THIRD_PARTY_NOTICES.md` و`tools/FFMPEG-LICENSE.txt` (FFmpeg من gyan.dev بترخيص GPLv3 وyt-dlp من مستودعه الرسمي).',
+            '- الأمان: http/https فقط، لا localhost ولا شبكات خاصة، لا shell، سجل يخفي معاملات الروابط، والضغط محلي دون المساس بالملف الأصلي.'
+          )
+          $lines | Set-Content -Path $notesFile -Encoding UTF8
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $env:ZIP_PATH --clobber
+            gh release edit $tag --title $title --notes-file $notesFile --prerelease
+          } else {
+            gh release create $tag $env:ZIP_PATH --title $title --notes-file $notesFile --prerelease
+          }
+          Write-Host "Published $tag"

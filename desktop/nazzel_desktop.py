@@ -560,7 +560,7 @@ class NazzelApp:
             else:
                 self.status_label.configure(text="خلص التنزيل بنجاح")
                 self.log_line("خلص التنزيل بنجاح")
-        elif code in {-15, 1} and getattr(self, "cancelled", False):
+        elif getattr(self, "cancelled", False):
             self.status_label.configure(text="اتلغت العملية")
             self.log_line("اتلغت العملية بطلبك")
         else:
