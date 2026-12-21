@@ -88,7 +88,7 @@ jobs:
           SIZE_BYTES: ${{ steps.pkg.outputs.size_bytes }}
           SHA256: ${{ steps.pkg.outputs.sha256 }}
         run: |
-          $tag = "desktop-v$VERSION"
+          $tag = "desktop-v$env:VERSION"
           $mb = [math]::Round([double]$env:SIZE_BYTES / 1048576.0, 2)
           $title = "نزّل Desktop v$env:VERSION (Windows x64 — نسخة تجريبية)"
           $notesFile = Join-Path $env:RUNNER_TEMP "desktop-release-notes.md"
