@@ -30,6 +30,18 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // التوقيع: أسرار GitHub الأربعة موجودة -> مفتاح release ثابت من
+    // البيئة (KEYSTORE_PATH). مش موجودة -> مفتاح debug مؤقت للتجربة.
+    // عمر ما تحط keystore حقيقي في الريبو.
+    signingConfigs {
+        create("release") {
+            storeFile = file(System.getenv("KEYSTORE_PATH") ?: "release.keystore")
+            storePassword = System.getenv("KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("KEY_ALIAS")
+            keyPassword = System.getenv("KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
             // Trial builds are debug-signed and not yet device-proven.
@@ -42,7 +54,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (System.getenv("KEYSTORE_PASSWORD") != null) signingConfigs.getByName("release") else signingConfigs.getByName("debug")
         }
     }
 
