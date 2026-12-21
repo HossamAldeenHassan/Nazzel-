@@ -87,13 +87,13 @@ class DownloadService : Service() {
             } catch (e: NazzelError) {
                 AppLog.error("DL", "failed res=" + e.msgRes, e)
                 DownloadBus.state.value = DlState(
-                    running = false, errorRes = e.msgRes, errorDetail = e.detail
+                    running = false, errorRes = e.msgRes, errorDetail = null
                 )
                 notify(buildNotification(0, getString(e.msgRes), false, true))
             } catch (t: Throwable) {
                 AppLog.error("DL", "failed unexpected", t)
                 DownloadBus.state.value = DlState(
-                    running = false, errorRes = R.string.err_generic, errorDetail = t.message
+                    running = false, errorRes = R.string.err_generic, errorDetail = null
                 )
                 notify(buildNotification(0, getString(R.string.err_generic), false, true))
             } finally {

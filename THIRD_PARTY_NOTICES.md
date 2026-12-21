@@ -4,5 +4,9 @@ Nazzel uses yt-dlp through youtubedl-android and bundles FFmpeg in the full vari
 Those components keep their own licences and notices. Before publishing a public
 release, include the exact licence texts supplied by the resolved dependency
 versions and verify FFmpeg build configuration and corresponding-source duties.
-The app's in-app yt-dlp update downloads executable tool code at user request;
-only use it if you trust that update channel.
+The app updates yt-dlp from the upstream stable channel before the first
+network extraction/download (the library bundles an old yt-dlp), then
+checks weekly when automatic tool updates are enabled in Settings. That
+downloads executable tool code from the yt-dlp release channel; disable
+automatic updates in Settings if you do not trust that channel, and note
+the first-update migration still runs once so TikTok extraction can work.

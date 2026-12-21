@@ -58,7 +58,7 @@
     <string name="settings_theme_desc">This version is always dark</string>
     <string name="settings_ytdlp">yt-dlp downloader</string>
     <string name="settings_version">Version</string>
-    <string name="settings_check_update">Check tool updates automatically (not active yet)</string>
+    <string name="settings_check_update">Update the downloader tool automatically (stable channel)</string>
     <string name="settings_log">Error log</string>
     <string name="settings_log_desc">Open the log if something breaks. Review it before sharing; links are redacted but file names may remain.</string>
     <string name="settings_about">About</string>
@@ -78,7 +78,10 @@
     <string name="err_permission_notifications">Notification permission was refused, progress will not show</string>
     <string name="err_save">Could not save the file to Movies</string>
     <string name="err_tool_init">Could not start the downloader tool</string>
-    <string name="err_tool_update">Could not update the downloader tool</string>
+    <string name="err_tool_update">Could not update the downloader tool. Check your connection and try again in Settings.</string>
+    <string name="err_tiktok">TikTok temporarily refused to read this video even after updating the tool. Wait a little and try again, or copy the link again from TikTok. Private or sign-in-only videos will not work.</string>
+    <string name="tool_updated">Downloader tool updated to %1$s</string>
+    <string name="tool_current">Downloader tool is up to date: %1$s</string>
     <string name="err_no_file">No file was produced after downloading</string>
     <string name="err_empty_url">The link is empty</string>
     <string name="err_merge_unavailable">This quality needs the audio and video merged, and merging is not available in this test build. Pick a lower quality.</string>

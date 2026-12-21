@@ -12,7 +12,7 @@ object Prefs {
     // initialization having succeeded or on lateinit state.
     val language = MutableStateFlow("ar")
     val accent = MutableStateFlow("blue")
-    val autoUpdate = MutableStateFlow(false)
+    val autoUpdate = MutableStateFlow(true)
     val lastUpdateCheck = MutableStateFlow(0L)
     val toolVersion = MutableStateFlow("")
 
@@ -22,7 +22,7 @@ object Prefs {
         sp = prefs
         language.value = prefs.getString("lang", "ar") ?: "ar"
         accent.value = prefs.getString("accent", "blue") ?: "blue"
-        autoUpdate.value = prefs.getBoolean("auto_update", false)
+        autoUpdate.value = prefs.getBoolean("auto_update", true)
         lastUpdateCheck.value = prefs.getLong("last_update_check", 0L)
         toolVersion.value = prefs.getString("tool_version", "") ?: ""
     }

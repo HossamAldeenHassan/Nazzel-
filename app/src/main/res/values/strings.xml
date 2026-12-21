@@ -65,7 +65,7 @@
     <string name="settings_theme_desc">الواجهة داكنة دائمًا في هذا الإصدار</string>
     <string name="settings_ytdlp">أداة التحميل yt-dlp</string>
     <string name="settings_version">الإصدار</string>
-    <string name="settings_check_update">فحص تحديث الأداة تلقائيًا (غير مفعّل حاليًا)</string>
+    <string name="settings_check_update">تحديث أداة التحميل تلقائيًا من القناة المستقرة</string>
     <string name="settings_log">سجل الأخطاء</string>
     <string name="settings_log_desc">افتح السجل لو حدث خطأ. راجع النص قبل مشاركته؛ الروابط تُنقّح لكن قد تبقى أسماء ملفات.</string>
     <string name="settings_about">حول</string>
@@ -87,7 +87,10 @@
     <string name="err_permission_notifications">تم رفض إذن الإشعارات، لن يظهر تقدّم التحميل</string>
     <string name="err_save">تعذّر حفظ الملف في مجلد الأفلام</string>
     <string name="err_tool_init">تعذّر تشغيل أداة التحميل</string>
-    <string name="err_tool_update">تعذّر تحديث أداة التحميل</string>
+    <string name="err_tool_update">تعذّر تحديث أداة التحميل. اتأكد من الإنترنت وجرّب تاني من الإعدادات.</string>
+    <string name="err_tiktok">تيك توك منع قراءة الفيديو مؤقتًا رغم تحديث الأداة. استنى شوية وجرّب تاني، أو انسخ الرابط من جديد من تيك توك. الفيديو الخاص أو اللي محتاج تسجيل دخول مش هيشتغل.</string>
+    <string name="tool_updated">تم تحديث أداة التحميل إلى %1$s</string>
+    <string name="tool_current">أداة التحميل محدثة: %1$s</string>
     <string name="err_no_file">لم يتم العثور على الملف بعد التحميل</string>
     <string name="err_empty_url">الرابط فارغ</string>
     <string name="err_merge_unavailable">هذه الجودة تحتاج دمج الصوت مع الفيديو، والدمج غير متاح في هذه النسخة التجريبية. اختر جودة أقل.</string>

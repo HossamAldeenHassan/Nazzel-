@@ -127,7 +127,7 @@ fun CompressCard() {
                     errorDetail = e.detail
                 } catch (t: Throwable) {
                     errorRes = R.string.err_compress_input
-                    errorDetail = t.message
+                    errorDetail = null
                 }
             }
         }
@@ -219,7 +219,7 @@ fun CompressCard() {
                 errorDetail = e.detail
             } catch (t: Throwable) {
                 errorRes = R.string.err_compress_failed
-                errorDetail = t.message
+                errorDetail = null
             } finally {
                 running = false
                 job = null
@@ -419,13 +419,6 @@ fun CompressCard() {
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium
                 )
-                if (!errorDetail.isNullOrBlank()) {
-                    Text(
-                        errorDetail!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
             }
         }
     }

@@ -99,7 +99,7 @@ fun DownloadScreen(pendingUrl: String?, onUrlConsumed: () -> Unit, onOpenLog: ()
                 errDetail = e.detail
             } catch (t: Throwable) {
                 errRes = R.string.err_generic
-                errDetail = t.message
+                errDetail = null
             } finally {
                 loading = false
             }
@@ -193,12 +193,7 @@ fun DownloadScreen(pendingUrl: String?, onUrlConsumed: () -> Unit, onOpenLog: ()
                                 Text(stringResource(R.string.action_cancel))
                             }
                         }
-                        if (dl.errorDetail != null) {
-                            Text(
-                                dl.errorDetail!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                        if (dl.errorRes != null) {
                             TextButton(onClick = onOpenLog) { Text(stringResource(R.string.settings_log)) }
                         }
                     }
@@ -215,13 +210,6 @@ fun DownloadScreen(pendingUrl: String?, onUrlConsumed: () -> Unit, onOpenLog: ()
                             color = MaterialTheme.colorScheme.error,
                             style = MaterialTheme.typography.bodyLarge
                         )
-                        if (errDetail != null) {
-                            Text(
-                                errDetail!!,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
                         TextButton(onClick = onOpenLog) { Text(stringResource(R.string.settings_log)) }
                     }
                 }

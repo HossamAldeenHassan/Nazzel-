@@ -110,11 +110,17 @@ fun SettingsScreen(onOpenLog: () -> Unit) {
                         scope.launch {
                             try {
                                 val r = Engine.updateTool(ctx)
-                                updateMsg = r
+                                updateMsg = when {
+                                    r.startsWith("updated:") ->
+                                        ctx.getString(R.string.tool_updated, r.removePrefix("updated:"))
+                                    r.startsWith("current:") ->
+                                        ctx.getString(R.string.tool_current, r.removePrefix("current:"))
+                                    else -> ctx.getString(R.string.tool_current, r)
+                                }
                             } catch (e: NazzelError) {
-                                updateMsg = ctx.getString(e.msgRes) + " — " + e.detail
+                                updateMsg = ctx.getString(e.msgRes)
                             } catch (t: Throwable) {
-                                updateMsg = ctx.getString(R.string.err_tool_update) + " — " + t.message
+                                updateMsg = ctx.getString(R.string.err_tool_update)
                             } finally {
                                 updating = false
                             }

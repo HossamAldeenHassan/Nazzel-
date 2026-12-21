@@ -29,29 +29,140 @@ data class Playable(val uri: Uri, val name: String, val sizeBytes: Long, val isV
 
 object Engine {
     const val FOLDER = "Nazzel"
+
+    // youtubedl-android 0.18.1 is the newest library release, but it bundles
+    // yt-dlp 2025.11.12. The library's own stable updater is therefore run
+    // before the first network extraction/download in this release, and then
+    // weekly when automatic tool updates are enabled. 2026.12.12 is the
+    // current stable yt-dlp release pinned by the desktop installer too.
+    private const val MIN_YTDLP_VERSION = "2026.12.12"
+    private const val UPDATE_CHECK_INTERVAL_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val TIKTOK_USER_AGENT =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
     private val initLock = Mutex()
 
     @Volatile
     private var ready = false
 
-    private suspend fun ensureInit(ctx: Context) = withContext(Dispatchers.IO) {
+    private suspend fun ensureInit(
+        ctx: Context,
+        updateToolForNetwork: Boolean = false
+    ) = withContext(Dispatchers.IO) {
         initLock.withLock {
-            if (ready) return@withLock
-            try {
-                val app = ctx.applicationContext
-                YoutubeDL.getInstance().init(app)
-                // The ffmpeg artifact is not usable merely by being bundled:
-                // upstream requires FFmpeg.init after YoutubeDL.init.
-                if (BuildConfig.HAS_FFMPEG) initFfmpeg(app)
-                ready = true
-                val version = runCatching { YoutubeDL.getInstance().version(app) }.getOrNull()
-                runCatching { AppLog.add("YTDLP", "init ok v" + (version ?: "?")) }
-            } catch (t: Throwable) {
-                ready = false
-                runCatching { AppLog.error("YTDLP", "init failed", t) }
-                throw NazzelError(R.string.err_tool_init, t.message ?: t.javaClass.simpleName)
+            val app = ctx.applicationContext
+            if (!ready) {
+                try {
+                    YoutubeDL.getInstance().init(app)
+                    // The ffmpeg artifact is not usable merely by being bundled:
+                    // upstream requires FFmpeg.init after YoutubeDL.init.
+                    if (BuildConfig.HAS_FFMPEG) initFfmpeg(app)
+                    ready = true
+                    val version = runCatching { YoutubeDL.getInstance().version(app) }.getOrNull()
+                    if (!version.isNullOrBlank()) {
+                        Prefs.init(app)
+                        Prefs.setToolVersion(version)
+                    }
+                    runCatching { AppLog.add("YTDLP", "init ok v" + (version ?: "?")) }
+                } catch (t: Throwable) {
+                    ready = false
+                    runCatching { AppLog.error("YTDLP", "init failed", t) }
+                    throw NazzelError(R.string.err_tool_init, t.message ?: t.javaClass.simpleName)
+                }
             }
+            if (updateToolForNetwork) maybeUpdateToolLocked(app)
         }
+    }
+
+    /**
+     * Updates the yt-dlp executable through youtubedl-android's stable
+     * channel. This downloads executable tool code from the upstream yt-dlp
+     * release channel, so it is deliberately limited to the stable channel
+     * and to network extraction/download paths; local compression never
+     * waits for it. A failed periodic check does not block a download when
+     * the installed tool is already new enough.
+     */
+    private fun maybeUpdateToolLocked(app: Context) {
+        Prefs.init(app)
+        val current = runCatching { YoutubeDL.getInstance().version(app) }
+            .getOrNull().orEmpty().ifBlank { Prefs.toolVersion.value }
+        val now = System.currentTimeMillis()
+        val outdated = current.isBlank() ||
+            compareToolVersion(current, MIN_YTDLP_VERSION) < 0
+        val periodic = Prefs.autoUpdate.value &&
+            now - Prefs.lastUpdateCheck.value >= UPDATE_CHECK_INTERVAL_MS
+        if (!outdated && !periodic) return
+        try {
+            val status = YoutubeDL.getInstance()
+                .updateYoutubeDL(app, YoutubeDL.UpdateChannel.STABLE)
+            val updated = runCatching { YoutubeDL.getInstance().version(app) }
+                .getOrNull().orEmpty()
+            if (updated.isNotBlank()) Prefs.setToolVersion(updated)
+            Prefs.setLastUpdateCheck(now)
+            AppLog.add(
+                "YTDLP",
+                "stable update " + (status?.name ?: "?") + " " + current + " -> " + updated
+            )
+            if (outdated &&
+                (updated.isBlank() || compareToolVersion(updated, MIN_YTDLP_VERSION) < 0)
+            ) {
+                throw NazzelError(
+                    R.string.err_tool_update,
+                    "yt-dlp remained older than " + MIN_YTDLP_VERSION + ": " + updated
+                )
+            }
+        } catch (e: NazzelError) {
+            throw e
+        } catch (t: Throwable) {
+            AppLog.error("YTDLP", "stable update failed", t)
+            if (outdated) {
+                throw NazzelError(
+                    R.string.err_tool_update,
+                    t.message ?: t.javaClass.simpleName
+                )
+            }
+            Prefs.setLastUpdateCheck(now)
+        }
+    }
+
+    private fun compareToolVersion(a: String, b: String): Int {
+        fun parts(v: String): List<Int> =
+            Regex("\d+").findAll(v).map { it.value.toIntOrNull() ?: 0 }.toList()
+        val left = parts(a)
+        val right = parts(b)
+        for (i in 0 until maxOf(left.size, right.size)) {
+            val diff = (left.getOrNull(i) ?: 0) - (right.getOrNull(i) ?: 0)
+            if (diff != 0) return diff
+        }
+        return 0
+    }
+
+    private fun isTikTokUrl(url: String): Boolean {
+        val host = Uri.parse(url).host?.lowercase().orEmpty()
+        return host == "tiktok.com" || host.endsWith(".tiktok.com")
+    }
+
+    private fun addCommonOptions(
+        req: YoutubeDLRequest,
+        url: String,
+        tiktokBrowserHeaders: Boolean
+    ) {
+        req.addOption("--ignore-config")
+        req.addOption("--no-playlist")
+        // Warnings are for the log, not the user interface. In particular,
+        // Android has no curl_cffi impersonation target for TikTok; showing
+        // that raw warning only frightens the user without giving a fix.
+        req.addOption("--no-warnings")
+        if (tiktokBrowserHeaders && isTikTokUrl(url)) {
+            req.addOption("--user-agent", TIKTOK_USER_AGENT)
+            req.addOption("--referer", "https://www.tiktok.com/")
+        }
+    }
+
+    private fun infoRequest(url: String, tiktokBrowserHeaders: Boolean): YoutubeDLRequest {
+        val req = YoutubeDLRequest(url)
+        addCommonOptions(req, url, tiktokBrowserHeaders)
+        return req
     }
 
     private fun initFfmpeg(ctx: Context) {
@@ -111,13 +222,26 @@ object Engine {
 
     suspend fun fetch(ctx: Context, rawUrl: String): MediaInfo = withContext(Dispatchers.IO) {
         val url = validateUrl(rawUrl)
-        ensureInit(ctx)
+        ensureInit(ctx, updateToolForNetwork = true)
         AppLog.add("FETCH", "host=" + hostOf(url))
         val info = try {
-            YoutubeDL.getInstance().getInfo(url)
+            YoutubeDL.getInstance().getInfo(infoRequest(url, tiktokBrowserHeaders = false))
         } catch (t: Throwable) {
-            AppLog.error("FETCH", "getInfo failed", t)
-            throw mapError(t)
+            if (!isTikTokUrl(url)) {
+                AppLog.error("FETCH", "getInfo failed", t)
+                throw mapError(t)
+            }
+            // TikTok sometimes serves a challenge page to the default
+            // request. One retry with ordinary browser headers is the free
+            // workaround available on Android, where curl_cffi TLS
+            // impersonation has no usable target in this library.
+            AppLog.add("FETCH", "tiktok retry with browser headers")
+            try {
+                YoutubeDL.getInstance().getInfo(infoRequest(url, tiktokBrowserHeaders = true))
+            } catch (t2: Throwable) {
+                AppLog.error("FETCH", "getInfo failed after tiktok retry", t2)
+                throw mapError(t2)
+            }
         }
         val formats = info.formats ?: emptyList()
         // Without ffmpeg only single-file formats are usable: video and audio must arrive together.
@@ -158,7 +282,7 @@ object Engine {
         onStage: (Int) -> Unit
     ): Pair<String, Uri> = withContext(Dispatchers.IO) {
         val url = validateUrl(rawUrl)
-        ensureInit(ctx)
+        ensureInit(ctx, updateToolForNetwork = true)
         // Internal cache only: partial downloads are not exposed through
         // shared/external storage while they are being produced.
         val work = File(ctx.cacheDir, "dl/" + System.currentTimeMillis())
@@ -167,8 +291,7 @@ object Engine {
         req.addOption("-o", work.absolutePath + "/%(title).80s.%(ext)s")
         req.addOption("-f", selector(q))
         req.addOption("--no-mtime")
-        req.addOption("--no-playlist")
-        req.addOption("--ignore-config")
+        addCommonOptions(req, url, tiktokBrowserHeaders = isTikTokUrl(url))
         req.addOption("--restrict-filenames")
         req.addOption("--max-filesize", "4G")
         if (BuildConfig.HAS_FFMPEG) {
@@ -183,7 +306,7 @@ object Engine {
         AppLog.add("DL", "start " + selector(q) + " -> " + work.name)
         try {
             YoutubeDL.getInstance().execute(req, "nazzel-" + System.currentTimeMillis()) { p, _eta, line ->
-                if (line.isNotBlank() && !line.contains("[download]")) AppLog.add("DL", line.take(200))
+                if (line.isNotBlank() && !line.contains("[download]") && !line.contains("WARNING:")) AppLog.add("DL", line.take(200))
                 val pct = when {
                     p.isNaN() || p <= 0f -> 0
                     p <= 1f -> (p * 100).toInt()
@@ -355,6 +478,12 @@ object Engine {
         val id = when {
             t is UnknownHostException || lower.contains("unable to download") || lower.contains("connection") ||
                 lower.contains("timed out") || lower.contains("network") -> R.string.err_network
+            lower.contains("tiktok") &&
+                (lower.contains("unable to extract") ||
+                    lower.contains("unexpected response") ||
+                    lower.contains("impersonation") ||
+                    lower.contains("webpage video data")) -> R.string.err_tiktok
+            lower.contains("impersonation") -> R.string.err_extract
             lower.contains("unsupported url") || lower.contains("is not a valid url") -> R.string.err_unsupported
             lower.contains("private video") || lower.contains("video unavailable") ||
                 lower.contains("has been removed") || lower.contains("not available") -> R.string.err_unavailable
