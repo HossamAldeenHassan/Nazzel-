@@ -151,7 +151,7 @@ fun truncateUtf8Bytes(text: String, maxBytes: Int): String {
 /** Preserve Arabic/Chinese titles; replace only filesystem-illegal chars. */
 fun sanitizeFileBase(raw: String): String =
     truncateUtf8Bytes(
-        raw.replace(Regex("[\\/:*?\"<>|\p{Cntrl}]"), " ")
+        raw.replace(Regex("[\\/:*?\"<>|\\p{Cntrl}]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim().trim('.'),
         180
