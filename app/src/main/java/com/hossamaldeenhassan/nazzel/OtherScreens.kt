@@ -1,5 +1,6 @@
 package com.hossamaldeenhassan.nazzel
 
+import android.app.Activity
 import android.content.Intent
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -55,12 +56,12 @@ fun SettingsScreen(onOpenLog: () -> Unit) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(
                         selected = lang == "ar",
-                        onClick = { Prefs.setLanguage("ar") },
+                        onClick = { if (lang != "ar") { Prefs.setLanguage("ar"); (ctx as? Activity)?.recreate() } },
                         label = { Text(stringResource(R.string.settings_lang_ar)) }
                     )
                     FilterChip(
                         selected = lang == "en",
-                        onClick = { Prefs.setLanguage("en") },
+                        onClick = { if (lang != "en") { Prefs.setLanguage("en"); (ctx as? Activity)?.recreate() } },
                         label = { Text(stringResource(R.string.settings_lang_en)) }
                     )
                 }

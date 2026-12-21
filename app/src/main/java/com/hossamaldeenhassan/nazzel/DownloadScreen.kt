@@ -117,7 +117,18 @@ fun DownloadScreen(pendingUrl: String?, onUrlConsumed: () -> Unit, onOpenLog: ()
         }
     }
 
+    val notificationPerm = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        AppLog.add("PERM", if (granted) "notifications granted" else "notifications refused")
+    }
+
     fun startDownload(q: Quality) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            runCatching { notificationPerm.launch(Manifest.permission.POST_NOTIFICATIONS) }
+        }
         val needsStorage = Build.VERSION.SDK_INT <= 28 &&
             ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         if (needsStorage) {

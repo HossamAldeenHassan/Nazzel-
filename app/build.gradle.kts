@@ -14,9 +14,9 @@ android {
     defaultConfig {
         applicationId = "com.hossamaldeenhassan.nazzel"
         minSdk = 24
-        targetSdk = 37
-        versionCode = 5
-        versionName = if (withFfmpeg) "0.1.3" else "0.1.3-slim"
+        targetSdk = 36
+        versionCode = 6
+        versionName = if (withFfmpeg) "0.1.4" else "0.1.4-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
     }
 
@@ -85,13 +85,11 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.activity:activity-compose:1.13.1")
-    implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.11.1")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.1")
 
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
-    implementation("androidx.compose.ui:ui-tooling-preview")
+    debugImplementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
 
     implementation("androidx.media3:media3-exoplayer:1.11.1")

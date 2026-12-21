@@ -1,15 +1,15 @@
 package com.hossamaldeenhassan.nazzel
 
-import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.Configuration
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -19,18 +19,17 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.Locale
 
 /** A media file handed to us by another app through ACTION_VIEW. */
 object PendingPlay {
@@ -42,18 +41,34 @@ class MainActivity : ComponentActivity() {
 
     private val sharedUrl = MutableStateFlow<String?>(null)
 
+    override fun attachBaseContext(newBase: Context) {
+        val lang = runCatching {
+            newBase.getSharedPreferences("nazzel_prefs", Context.MODE_PRIVATE)
+                .getString("lang", "ar")
+        }.getOrNull()?.takeIf { it == "ar" || it == "en" } ?: "ar"
+        val locale = Locale(lang)
+        val config = Configuration(newBase.resources.configuration)
+        config.setLocale(locale)
+        config.setLayoutDirection(locale)
+        super.attachBaseContext(newBase.createConfigurationContext(config))
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        AppLog.add("ACT", "onCreate")
+        runCatching { AppLog.add("ACT", "onCreate") }
         readIntent(intent)
+        val crash = CrashCapture.read(this)
+        if (crash != null) {
+            showCrashScreen(crash)
+            return
+        }
         setContent {
             val lang by Prefs.language.collectAsState()
             val accent by Prefs.accent.collectAsState()
             ProvideLocale(lang) {
                 NazzelTheme(accent) {
                     AppRoot(
-                        pendingUrlFlow = sharedUrl,
-                        onAskNotifications = { askNotifications() }
+                        pendingUrlFlow = sharedUrl
                     )
                 }
             }
@@ -91,32 +106,55 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun askNotifications() {
-        if (Build.VERSION.SDK_INT >= 33) {
-            runCatching {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 91)
-            }.onFailure { AppLog.error("PERM", "notification request failed", it) }
+    private fun showCrashScreen(crash: String) {
+        val root = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(48, 64, 48, 48)
+            setBackgroundColor(0xFF0F1014.toInt())
         }
+        root.addView(android.widget.TextView(this).apply {
+            text = "نزّل وقف في المرة اللي فاتت"
+            textSize = 22f
+            setTextColor(0xFFECEEF3.toInt())
+        })
+        root.addView(android.widget.TextView(this).apply {
+            text = "انسخ سبب الوقوف وابعه، أو امسحه وحاول تفتح التطبيق."
+            textSize = 16f
+            setTextColor(0xFFB9BECB.toInt())
+            setPadding(0, 24, 0, 24)
+        })
+        val scroll = android.widget.ScrollView(this)
+        scroll.addView(android.widget.TextView(this).apply {
+            text = crash
+            textSize = 12f
+            setTextColor(0xFFECEEF3.toInt())
+            setTextIsSelectable(true)
+        })
+        root.addView(scroll, android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(android.widget.Button(this).apply {
+            text = "نسخ سبب الوقوف"
+            setOnClickListener {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("Nazzel crash", crash))
+            }
+        })
+        root.addView(android.widget.Button(this).apply {
+            text = "مسح وحاول تفتح"
+            setOnClickListener {
+                CrashCapture.clear(this@MainActivity)
+                recreate()
+            }
+        })
+        setContentView(root)
     }
 }
 
 @Composable
-private fun AppRoot(pendingUrlFlow: MutableStateFlow<String?>, onAskNotifications: () -> Unit) {
+private fun AppRoot(pendingUrlFlow: MutableStateFlow<String?>) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    if (tab !in 0..3) tab = 0
     var showLog by rememberSaveable { mutableStateOf(false) }
     val pendingUrl by pendingUrlFlow.collectAsState()
-
-    val notifPerm = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        AppLog.add("PERM", if (granted) "notifications granted" else "notifications refused")
-    }
-
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= 33) {
-            runCatching { notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS) }
-        }
-    }
 
     BackHandler(enabled = showLog) { showLog = false }
 

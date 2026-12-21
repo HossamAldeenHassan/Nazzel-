@@ -1,6 +1,5 @@
 package com.hossamaldeenhassan.nazzel
 
-import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -15,12 +14,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import java.util.Locale
 
 data class AccentOption(val key: String, val color: Color)
 
@@ -58,23 +55,12 @@ fun NazzelTheme(accentKey: String, content: @Composable () -> Unit) {
     MaterialTheme(colorScheme = scheme, content = content)
 }
 
-/** Applies the in-app language to every composable below it, RTL for Arabic. */
+/** Layout direction only. Locale is applied in MainActivity.attachBaseContext
+ * so Compose keeps the real Activity as LocalContext. */
 @Composable
 fun ProvideLocale(language: String, content: @Composable () -> Unit) {
-    val base = LocalContext.current
-    val localized = remember(language) {
-        val loc = Locale(language)
-        val cfg = Configuration(base.resources.configuration)
-        cfg.setLocale(loc)
-        cfg.setLayoutDirection(loc)
-        base.createConfigurationContext(cfg)
-    }
     val direction = if (language == "ar") LayoutDirection.Rtl else LayoutDirection.Ltr
-    CompositionLocalProvider(
-        LocalContext provides localized,
-        LocalLayoutDirection provides direction,
-        content = content
-    )
+    CompositionLocalProvider(LocalLayoutDirection provides direction, content = content)
 }
 
 @Composable
