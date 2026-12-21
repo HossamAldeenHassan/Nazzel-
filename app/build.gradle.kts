@@ -99,6 +99,7 @@ dependencies {
     implementation("androidx.media3:media3-transformer:1.11.1")
     implementation("androidx.media3:media3-effect:1.11.1")
     implementation("androidx.media3:media3-common:1.11.1")
+    implementation("androidx.media3:media3-muxer:1.11.1")
 
     implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
     if (withFfmpeg) {
