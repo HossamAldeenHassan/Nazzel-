@@ -13,7 +13,7 @@ if (-not (Test-Path (Join-Path $venv "Scripts\python.exe"))) {
 $venvPython = Join-Path $venv "Scripts\python.exe"
 
 & $venvPython -m pip install --upgrade pip
-& $venvPython -m pip install "pyinstaller==6.22.3"
+& $venvPython -m pip install "pyinstaller==6.22.3" "customtkinter==5.2.2"
 & $venvPython -m unittest -v test_nazzel_desktop.py
 if ($LASTEXITCODE -ne 0) { throw "فشلت الاختبارات" }
 
@@ -22,6 +22,7 @@ if ($LASTEXITCODE -ne 0) { throw "فشلت الاختبارات" }
     --clean `
     --onefile `
     --windowed `
+    --collect-all customtkinter `
     --name "NazzelDesktop" `
     "nazzel_desktop.py"
 if ($LASTEXITCODE -ne 0) { throw "فشل بناء NazzelDesktop.exe" }

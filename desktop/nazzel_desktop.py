@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.2"
+APP_VERSION = "0.1.3"
 VIDEO_EXTENSIONS = {".mp4", ".mkv", ".mov", ".webm", ".avi", ".m4v", ".wmv", ".flv", ".mpg", ".mpeg", ".3gp"}
 MAX_DOWNLOAD = "4G"
 TELEGRAM_HOSTS = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
@@ -466,28 +466,34 @@ def parse_download_percent(line: str) -> float | None:
 
 
 # ----------------------------- واجهة المستخدم -----------------------------
+# هوية «نزّل»: مكتبة حلقات دافئة — ورق كريمي، شريط جانبي بترولي عميق،
+# نحاسي واحد للفعل الأساسي، بطاقات بيضاء مدوّرة وشرائح اختيار واضحة.
 try:
     import tkinter as tk
-    from tkinter import filedialog, messagebox, ttk
+    from tkinter import filedialog, messagebox
+    import customtkinter as ctk
 except Exception:  # pragma: no cover - بيئة بلا واجهة
     tk = None  # type: ignore[assignment]
+    ctk = None  # type: ignore[assignment]
 
 
 class NazzelApp:
-    # هوية نزّل: بترولي عميق + كريمي + نحاسي، خطوات واضحة من اليمين.
-    BG = "#0b2427"
-    SURFACE = "#12363a"
-    SURFACE_2 = "#173f43"
-    INK = "#f7f1e5"
-    MUTED = "#c7d8d3"
-    ACCENT = "#e09a5a"
-    ACCENT_DARK = "#241a12"
-    TEAL = "#7fd1bd"
-    DANGER = "#ffb4a2"
-    BORDER = "#2b555a"
-    FONT = "Segoe UI"
+    PAPER = "#f6f1e7"
+    CARD = "#fffdf8"
+    CARD_EDGE = "#e7dcc8"
+    SIDEBAR = "#0d2f33"
+    SIDEBAR_2 = "#144047"
+    INK = "#17333a"
+    MUTED = "#6d7a74"
+    ACCENT = "#c96f2e"
+    ACCENT_HOVER = "#b25f24"
+    ACCENT_SOFT = "#f7e3cf"
+    TEAL = "#17705f"
+    TEAL_SOFT = "#dcefe6"
+    DANGER = "#b3382c"
+    FIELD = "#fbf7ee"
 
-    def __init__(self, root: "tk.Tk") -> None:
+    def __init__(self, root) -> None:
         self.root = root
         self.process: subprocess.Popen[str] | None = None
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -507,360 +513,378 @@ class NazzelApp:
         self.batch_height = "حتى 720p"
         self.batch_target: float | None = None
         self.compress_duration: float | None = None
+        self.page = "download"
+        self._chip_groups: dict[str, list[tuple[str, object]]] = {}
+
+        families = set(tk.font.families(root)) if hasattr(tk, "font") else set()
+        self.FONT = next(
+            (f for f in ("Segoe UI", "Cairo", "Noto Kufi Arabic", "Noto Sans Arabic")
+             if f in families),
+            "Segoe UI",
+        )
 
         root.title(f"{APP_NAME} {APP_VERSION}")
-        root.geometry("1120x900")
-        root.minsize(940, 720)
-        root.configure(bg=self.BG)
-        self._style()
+        root.geometry("1180x900")
+        root.minsize(1020, 700)
+        root.configure(fg_color=self.PAPER)
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_columnconfigure(1, weight=0)
+        root.grid_rowconfigure(0, weight=1)
 
-        header = tk.Frame(root, bg=self.BG)
-        header.pack(fill="x", padx=24, pady=(8, 2))
-        mark = tk.Canvas(header, width=50, height=50, bg=self.BG, highlightthickness=0)
-        mark.pack(side="right")
-        mark.create_rectangle(2, 2, 48, 48, fill=self.ACCENT, outline="")
-        mark.create_line(25, 11, 25, 31, fill=self.ACCENT_DARK, width=6, capstyle="round")
-        mark.create_line(15, 23, 25, 33, 35, 23, fill=self.ACCENT_DARK, width=6, capstyle="round", joinstyle="round")
-        mark.create_line(14, 40, 36, 40, fill=self.ACCENT_DARK, width=5, capstyle="round")
-        title_box = tk.Frame(header, bg=self.BG)
-        title_box.pack(side="right", padx=(0, 14))
-        tk.Label(
-            title_box, text="نزّل", bg=self.BG, fg=self.INK,
-            font=(self.FONT, 26, "bold"), anchor="e",
-        ).pack(anchor="e")
-        tk.Label(
-            title_box,
-            text="نزّل من رابط، أو اضغط فيديو وحلقات على جهازك — بلا حساب وبلا سيرفر",
-            bg=self.BG, fg=self.MUTED, font=(self.FONT, 11), anchor="e",
-        ).pack(anchor="e")
-        meta = tk.Frame(header, bg=self.BG)
-        meta.pack(side="left", anchor="n")
-        tk.Label(
-            meta, text=f"الإصدار {APP_VERSION}", bg=self.SURFACE, fg=self.TEAL,
-            font=(self.FONT, 10, "bold"), padx=12, pady=5,
-        ).pack(anchor="w")
-        self.tools_label = tk.Label(
-            meta, text="", bg=self.BG, fg=self.MUTED,
-            font=(self.FONT, 9), anchor="w", justify="left",
-        )
-        self.tools_label.pack(anchor="w", pady=(6, 0))
+        self._build_sidebar(root)
+        main = ctk.CTkFrame(root, fg_color=self.PAPER, corner_radius=0)
+        main.grid(row=0, column=0, sticky="nsew")
+        main.grid_columnconfigure(0, weight=1)
+        main.grid_rowconfigure(1, weight=1)
+        self._build_header(main)
+
+        self.pages = {}
+        for name in ("download", "compress"):
+            page = ctk.CTkScrollableFrame(
+                main, fg_color=self.PAPER, corner_radius=0,
+                scrollbar_button_color=self.CARD_EDGE,
+                scrollbar_button_hover_color=self.ACCENT_SOFT,
+            )
+            page.grid(row=1, column=0, sticky="nsew", padx=(26, 10), pady=(2, 6))
+            page.grid_columnconfigure(0, weight=1)
+            self.pages[name] = page
+        self._build_download_page(self.pages["download"])
+        self._build_compress_page(self.pages["compress"])
+        self._build_status(main)
+        self.show_page("download")
         self.refresh_tools_label()
-
-        notebook = ttk.Notebook(root)
-        notebook.pack(fill="both", expand=True, padx=24, pady=(4, 8))
-        self.download_tab = tk.Frame(notebook, bg=self.BG)
-        self.compress_tab = tk.Frame(notebook, bg=self.BG)
-        # Tk يرتب التبويبات من اليسار؛ نضيف الضغط أولًا ليظهر التنزيل أقصى اليمين في RTL.
-        notebook.add(self.compress_tab, text="  ٢  ضغط فيديو أو حلقات  ")
-        notebook.add(self.download_tab, text="  ١  تنزيل من رابط  ")
-        notebook.select(self.download_tab)
-        self.notebook = notebook
-        self.download_inner, self.download_canvas = self._scrollable_tab(self.download_tab)
-        self.compress_inner, self.compress_canvas = self._scrollable_tab(self.compress_tab)
-        root.bind_all("<MouseWheel>", self._on_mousewheel)
-        root.bind_all("<Button-4>", self._on_mousewheel)
-        root.bind_all("<Button-5>", self._on_mousewheel)
-        self._build_download_tab()
-        self._build_compress_tab()
-
-        status_card = tk.Frame(
-            root, bg=self.SURFACE, highlightbackground=self.BORDER, highlightthickness=1
-        )
-        status_card.pack(fill="x", padx=24, pady=(0, 12))
-        status_head = tk.Frame(status_card, bg=self.SURFACE)
-        status_head.pack(fill="x", padx=16, pady=(6, 0))
-        tk.Label(
-            status_head, text="الحالة الآن", bg=self.SURFACE, fg=self.TEAL,
-            font=(self.FONT, 11, "bold"),
-        ).pack(side="right")
-        self.progress_text = tk.Label(
-            status_head, text="جاهز", bg=self.SURFACE, fg=self.MUTED,
-            font=(self.FONT, 10, "bold"),
-        )
-        self.progress_text.pack(side="left")
-        self.status_label = tk.Label(
-            status_card, text="اختر تبويبًا من فوق وابدأ بالخطوة رقم ١.",
-            bg=self.SURFACE, fg=self.INK, font=(self.FONT, 12, "bold"),
-            anchor="e", justify="right", wraplength=1020,
-        )
-        self.status_label.pack(fill="x", padx=16, pady=(0, 6))
-        self.progress = ttk.Progressbar(status_card, maximum=100)
-        self.progress.pack(fill="x", padx=16)
-        tk.Label(
-            status_card, text="السجل والتقرير", bg=self.SURFACE, fg=self.MUTED,
-            font=(self.FONT, 9, "bold"), anchor="e",
-        ).pack(fill="x", padx=16, pady=(8, 2))
-        self.log = tk.Text(
-            status_card, height=1, wrap="word", font=(self.FONT, 10),
-            bg="#0e2d30", fg=self.INK, insertbackground=self.INK,
-            relief="flat", padx=10, pady=8,
-        )
-        self.log.pack(fill="x", padx=16, pady=(0, 6))
-        self.log.configure(state="disabled")
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self.poll_events)
 
-    def _style(self) -> None:
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except tk.TclError:
-            pass
-        style.configure(".", background=self.BG, foreground=self.INK, font=(self.FONT, 11))
-        style.configure("TNotebook", background=self.BG, borderwidth=0, tabmargins=(0, 0, 0, 0))
-        style.configure(
-            "TNotebook.Tab", background=self.SURFACE, foreground=self.MUTED,
-            padding=(26, 10), font=(self.FONT, 13, "bold"), borderwidth=0,
-        )
-        style.map(
-            "TNotebook.Tab",
-            background=[("selected", self.ACCENT)],
-            foreground=[("selected", self.ACCENT_DARK)],
-        )
-        style.configure(
-            "TCombobox", fieldbackground="#0e2d30", background=self.SURFACE_2,
-            foreground=self.INK, arrowcolor=self.ACCENT, padding=8,
-            font=(self.FONT, 11),
-        )
-        style.map("TCombobox", fieldbackground=[("readonly", "#0e2d30")], foreground=[("readonly", self.INK)])
-        style.configure(
-            "Horizontal.TProgressbar", background=self.ACCENT,
-            troughcolor="#0e2d30", bordercolor=self.BORDER, thickness=14,
+    # ---------- أدوات بناء صغيرة ----------
+    def font(self, size: int, weight: str = "normal"):
+        return ctk.CTkFont(family=self.FONT, size=size, weight=weight)
+
+    def label(self, parent, text, size=13, color=None, weight="normal", anchor="e", **kw):
+        return ctk.CTkLabel(
+            parent, text=text, font=self.font(size, weight),
+            text_color=color or self.INK, anchor=anchor, justify="right", **kw,
         )
 
+    def button(self, parent, text, command, primary=False, width=None, height=44, size=14):
+        return ctk.CTkButton(
+            parent, text=text, command=command, height=height,
+            width=width or 140, corner_radius=12,
+            font=self.font(size, "bold"),
+            fg_color=self.ACCENT if primary else self.CARD,
+            hover_color=self.ACCENT_HOVER if primary else self.ACCENT_SOFT,
+            text_color="#ffffff" if primary else self.INK,
+            border_width=0 if primary else 1,
+            border_color=self.CARD_EDGE,
+            text_color_disabled="#b9aa93",
+        )
+
+    def entry(self, parent, variable, placeholder=""):
+        return ctk.CTkEntry(
+            parent, textvariable=variable, height=48, corner_radius=12,
+            font=self.font(13), fg_color=self.FIELD, border_color=self.CARD_EDGE,
+            border_width=1, text_color=self.INK, placeholder_text=placeholder,
+            placeholder_text_color=self.MUTED, justify="left",
+        )
+
+    def card(self, parent, step, title, subtitle):
+        card = ctk.CTkFrame(
+            parent, fg_color=self.CARD, corner_radius=20,
+            border_width=1, border_color=self.CARD_EDGE,
+        )
+        card.grid(sticky="ew", pady=(0, 16))
+        card.grid_columnconfigure(0, weight=1)
+        head = ctk.CTkFrame(card, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=24, pady=(20, 4))
+        head.grid_columnconfigure(0, weight=1)
+        badge = ctk.CTkLabel(
+            head, text=step, width=38, height=38, corner_radius=19,
+            fg_color=self.ACCENT, text_color="#ffffff", font=self.font(16, "bold"),
+        )
+        badge.grid(row=0, column=1, rowspan=2, padx=(14, 0))
+        self.label(head, title, 19, weight="bold").grid(row=0, column=0, sticky="e")
+        self.label(head, subtitle, 12, self.MUTED).grid(row=1, column=0, sticky="e", pady=(2, 0))
+        body = ctk.CTkFrame(card, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="ew", padx=24, pady=(10, 22))
+        body.grid_columnconfigure(0, weight=1)
+        return body
+
+    def chips(self, parent, group, options, variable, columns=None):
+        """شرائح اختيار: كل خيار زر واضح، والمختار نحاسي ممتلئ."""
+        frame = ctk.CTkFrame(parent, fg_color="transparent")
+        frame.grid(sticky="ew")
+        cols = columns or len(options)
+        for i in range(cols):
+            frame.grid_columnconfigure(i, weight=1, uniform=group)
+        buttons = []
+        # RTL: أول خيار أقصى اليمين
+        for index, option in enumerate(options):
+            row, col_from_right = divmod(index, cols)
+            col = cols - 1 - col_from_right
+            btn = ctk.CTkButton(
+                frame, text=option, height=46, corner_radius=12,
+                font=self.font(13, "bold"),
+                command=lambda o=option: self._pick_chip(group, variable, o),
+            )
+            btn.grid(row=row, column=col, sticky="ew",
+                     padx=(0 if col == 0 else 6, 0), pady=(0, 6))
+            buttons.append((option, btn))
+        self._chip_groups[group] = buttons
+        self._paint_chips(group, variable.get())
+        return frame
+
+    def _pick_chip(self, group, variable, option):
+        variable.set(option)
+        self._paint_chips(group, option)
+
+    def _paint_chips(self, group, selected):
+        for option, btn in self._chip_groups.get(group, []):
+            if option == selected:
+                btn.configure(fg_color=self.ACCENT, hover_color=self.ACCENT_HOVER,
+                              text_color="#ffffff", border_width=0)
+            else:
+                btn.configure(fg_color=self.FIELD, hover_color=self.ACCENT_SOFT,
+                              text_color=self.INK, border_width=1,
+                              border_color=self.CARD_EDGE)
+
+    # ---------- الهيكل ----------
+    def _build_sidebar(self, root):
+        side = ctk.CTkFrame(root, fg_color=self.SIDEBAR, corner_radius=0, width=252)
+        side.grid(row=0, column=1, sticky="nsew")
+        side.grid_propagate(False)
+        side.grid_columnconfigure(0, weight=1)
+        side.grid_rowconfigure(6, weight=1)
+
+        mark = ctk.CTkLabel(
+            side, text="↓", width=58, height=58, corner_radius=18,
+            fg_color=self.ACCENT, text_color="#ffffff", font=self.font(30, "bold"),
+        )
+        mark.grid(row=0, column=0, sticky="e", padx=26, pady=(30, 12))
+        self.label(side, "نزّل", 34, "#ffffff", "bold").grid(
+            row=1, column=0, sticky="e", padx=26)
+        self.label(
+            side, "نزّل واضغط حلقاتك\nعلى جهازك، بلا حساب", 13, "#a8c4bd",
+        ).grid(row=2, column=0, sticky="e", padx=26, pady=(4, 30))
+
+        self.nav_buttons = {}
+        for row, (name, text, hint) in enumerate((
+            ("download", "تنزيل من رابط", "يوتيوب وتيليجرام العام"),
+            ("compress", "ضغط الحلقات", "ملف أو مجلد كامل"),
+        ), start=3):
+            btn = ctk.CTkButton(
+                side, text=text, height=58, corner_radius=16, anchor="e",
+                font=self.font(17, "bold"),
+                command=lambda n=name: self.show_page(n),
+            )
+            btn.grid(row=row, column=0, sticky="ew", padx=18, pady=(0, 12))
+            self.nav_buttons[name] = btn
+
+        foot = ctk.CTkFrame(side, fg_color=self.SIDEBAR_2, corner_radius=16)
+        foot.grid(row=7, column=0, sticky="ew", padx=18, pady=(0, 24))
+        self.tools_label = self.label(foot, "", 12, "#cfe3dc", "bold")
+        self.tools_label.grid(row=0, column=0, sticky="ew", padx=16, pady=(14, 2))
+        self.label(foot, f"الإصدار {APP_VERSION}", 11, "#8fb3aa").grid(
+            row=1, column=0, sticky="e", padx=16, pady=(0, 14))
+
+    def _build_header(self, main):
+        head = ctk.CTkFrame(main, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=30, pady=(26, 10))
+        head.grid_columnconfigure(0, weight=1)
+        self.page_title = self.label(head, "", 28, weight="bold")
+        self.page_title.grid(row=0, column=0, sticky="e")
+        self.page_subtitle = self.label(head, "", 13, self.MUTED)
+        self.page_subtitle.grid(row=1, column=0, sticky="e", pady=(3, 0))
+
+    def show_page(self, name):
+        self.page = name
+        for page_name, page in self.pages.items():
+            if page_name == name:
+                page.grid()
+            else:
+                page.grid_remove()
+        titles = {
+            "download": ("تنزيل من رابط", "الصق الرابط، اختر الجودة، وسيب الباقي على نزّل."),
+            "compress": ("ضغط الحلقات", "حلقة واحدة أو مجلد كامل — الأصل لا يُمس أبدًا."),
+        }
+        title, subtitle = titles[name]
+        self.page_title.configure(text=title)
+        self.page_subtitle.configure(text=subtitle)
+        for nav_name, btn in self.nav_buttons.items():
+            if nav_name == name:
+                btn.configure(fg_color=self.ACCENT, hover_color=self.ACCENT_HOVER,
+                              text_color="#ffffff")
+            else:
+                btn.configure(fg_color="transparent", hover_color=self.SIDEBAR_2,
+                              text_color="#d7e6e0")
+
+    def _build_status(self, main):
+        card = ctk.CTkFrame(
+            main, fg_color=self.SIDEBAR, corner_radius=20,
+        )
+        card.grid(row=2, column=0, sticky="ew", padx=26, pady=(4, 24))
+        card.grid_columnconfigure(0, weight=1)
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.grid(row=0, column=0, sticky="ew", padx=22, pady=(16, 2))
+        top.grid_columnconfigure(0, weight=1)
+        self.progress_text = self.label(top, "جاهز", 13, "#f0b27a", "bold", anchor="w")
+        self.progress_text.grid(row=0, column=0, sticky="w")
+        self.label(top, "الحالة الآن", 12, "#8fb3aa", "bold").grid(row=0, column=1, sticky="e")
+        self.status_label = self.label(
+            card, "ابدأ من الخطوة رقم ١ في الأعلى.", 16, "#ffffff", "bold",
+            wraplength=820,
+        )
+        self.status_label.grid(row=1, column=0, sticky="e", padx=22, pady=(0, 10))
+        self.progress = ctk.CTkProgressBar(
+            card, height=12, corner_radius=6, fg_color=self.SIDEBAR_2,
+            progress_color=self.ACCENT, mode="determinate",
+        )
+        self.progress.set(0)
+        self.progress.grid(row=2, column=0, sticky="ew", padx=22)
+        self.label(card, "السجل والتقرير", 11, "#8fb3aa", "bold").grid(
+            row=3, column=0, sticky="e", padx=22, pady=(12, 4))
+        self.log = ctk.CTkTextbox(
+            card, height=46, corner_radius=12, font=self.font(12),
+            fg_color="#0a262a", text_color="#d7e6e0", border_width=0,
+            scrollbar_button_color=self.SIDEBAR_2,
+        )
+        self.log.grid(row=4, column=0, sticky="ew", padx=22, pady=(0, 18))
+        self.log.configure(state="disabled")
+
+    # ---------- الصفحات ----------
+    def _build_download_page(self, page):
+        body = self.card(
+            page, "١", "الصق رابط الفيديو",
+            "يوتيوب أو منشور تيليجرام عام. الروابط الخاصة والدعوة تُرفض لحمايتك.",
+        )
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.grid(sticky="ew")
+        row.grid_columnconfigure(0, weight=1)
+        self.url_var = tk.StringVar()
+        self.entry(row, self.url_var, "https://…").grid(row=0, column=0, sticky="ew")
+        self.button(row, "لصق الرابط", self.paste_url, width=150, height=48).grid(
+            row=0, column=1, padx=(12, 0))
+
+        body = self.card(
+            page, "٢", "اختر الجودة ومكان الحفظ",
+            "الجودة الأقل تنزّل أسرع وتستهلك إنترنت أقل. 360p مناسبة للحلقات الطويلة.",
+        )
+        self.label(body, "جودة التنزيل", 13, weight="bold").grid(sticky="e", pady=(0, 8))
+        self.quality_var = tk.StringVar(value="حتى 720p")
+        self.chips(body, "quality", list(QUALITY_FORMATS), self.quality_var, columns=3)
+        self.label(body, "هيتحفظ فين؟", 13, weight="bold").grid(sticky="e", pady=(14, 8))
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.grid(sticky="ew")
+        row.grid_columnconfigure(0, weight=1)
+        self.download_dir_var = tk.StringVar(value=self.default_output())
+        self.entry(row, self.download_dir_var).grid(row=0, column=0, sticky="ew")
+        self.button(
+            row, "اختيار مجلد", lambda: self.choose_dir(self.download_dir_var),
+            width=150, height=48,
+        ).grid(row=0, column=1, padx=(12, 0))
+
+        body = self.card(
+            page, "٣", "ابدأ التنزيل",
+            "هتشوف التقدم تحت. لو تيليجرام لم يعرض ملفًا، هنقول السبب والحل بدل نجاح كاذب.",
+        )
+        actions = ctk.CTkFrame(body, fg_color="transparent")
+        actions.grid(sticky="ew")
+        actions.grid_columnconfigure(0, weight=1)
+        self.label(actions, "نزّل فقط ما تملك حق تنزيله.", 12, self.MUTED, anchor="w").grid(
+            row=0, column=0, sticky="w")
+        self.cancel_button = self.button(actions, "إلغاء", self.cancel, width=120, height=52)
+        self.cancel_button.grid(row=0, column=1, padx=(12, 0))
+        self.cancel_button.configure(state="disabled")
+        self.download_button = self.button(
+            actions, "ابدأ التنزيل الآن", self.start_download,
+            primary=True, width=220, height=52, size=16,
+        )
+        self.download_button.grid(row=0, column=2)
+
+    def _build_compress_page(self, page):
+        body = self.card(
+            page, "١", "اختر فيديو واحد أو حلقات كثيرة",
+            "الأصل لا يُحذف ولا يُستبدل. كل حلقة هتطلع في ملف مضغوط منفصل.",
+        )
+        choices = ctk.CTkFrame(body, fg_color="transparent")
+        choices.grid(sticky="ew")
+        choices.grid_columnconfigure(0, weight=1)
+        self.button(choices, "مسح الاختيار", self.clear_sources, width=140).grid(
+            row=0, column=0, sticky="w")
+        self.button(choices, "ملف واحد", self.choose_video, width=150).grid(row=0, column=1)
+        self.button(choices, "عدة ملفات", self.choose_videos, width=150).grid(
+            row=0, column=2, padx=(10, 0))
+        self.button(
+            choices, "مجلد حلقات كامل", self.choose_episode_folder,
+            primary=True, width=210,
+        ).grid(row=0, column=3, padx=(10, 0))
+        self.source_var = tk.StringVar()
+        self.selection_info = self.label(
+            body,
+            "لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",
+            13, self.TEAL, "bold",
+        )
+        self.selection_info.grid(sticky="ew", pady=(16, 8))
+        self.source_list = ctk.CTkTextbox(
+            body, height=86, corner_radius=12, font=self.font(12),
+            fg_color=self.FIELD, text_color=self.INK,
+            border_width=1, border_color=self.CARD_EDGE,
+            scrollbar_button_color=self.CARD_EDGE,
+        )
+        self.source_list.grid(sticky="ew")
+        self.source_list.configure(state="disabled")
+
+        body = self.card(
+            page, "٢", "اختر جودة واحدة لكل الحلقات",
+            "360p أصغر حجمًا ومناسبة للموبايل؛ 720p أوضح. الحجم المستهدف اختياري ولكل ملف.",
+        )
+        self.label(body, "توازن الجودة والحجم", 13, weight="bold").grid(sticky="e", pady=(0, 8))
+        self.preset_var = tk.StringVar(value="متوازن")
+        self.chips(body, "preset", list(CRF_PRESETS), self.preset_var, columns=4)
+        self.label(body, "أقصى دقة", 13, weight="bold").grid(sticky="e", pady=(14, 8))
+        self.height_var = tk.StringVar(value="حتى 720p")
+        self.chips(body, "height", list(HEIGHT_PRESETS), self.height_var, columns=5)
+        self.label(body, "حجم مستهدف MB لكل ملف (اختياري)", 13, weight="bold").grid(
+            sticky="e", pady=(14, 8))
+        self.target_var = tk.StringVar()
+        target = self.entry(body, self.target_var, "مثال: 50")
+        target.grid(sticky="ew")
+
+        body = self.card(
+            page, "٣", "اختر مكان الحفظ وابدأ",
+            "هنضغط ملفًا بعد ملف، ولو واحد فشل هنكمل الباقي ونعرض تقريرًا في النهاية.",
+        )
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.grid(sticky="ew")
+        row.grid_columnconfigure(0, weight=1)
+        self.compress_dir_var = tk.StringVar(value=self.default_output())
+        self.entry(row, self.compress_dir_var).grid(row=0, column=0, sticky="ew")
+        self.button(
+            row, "اختيار مجلد الحفظ", lambda: self.choose_dir(self.compress_dir_var),
+            width=180, height=48,
+        ).grid(row=0, column=1, padx=(12, 0))
+        actions = ctk.CTkFrame(body, fg_color="transparent")
+        actions.grid(sticky="ew", pady=(16, 0))
+        actions.grid_columnconfigure(0, weight=1)
+        self.cancel_button2 = self.button(
+            actions, "إلغاء المجموعة", self.cancel, width=160, height=52)
+        self.cancel_button2.grid(row=0, column=1)
+        self.cancel_button2.configure(state="disabled")
+        self.compress_button = self.button(
+            actions, "ابدأ الضغط", self.start_compress,
+            primary=True, width=220, height=52, size=16,
+        )
+        self.compress_button.grid(row=0, column=2, padx=(12, 0))
+
+    # ---------- منطق الواجهة ----------
     @staticmethod
     def default_output() -> str:
         return str(Path.home() / "Downloads" / "Nazzel")
 
     def refresh_tools_label(self) -> None:
-        yt = "جاهز" if find_tool("yt-dlp") else "ناقص"
-        ff = "جاهز" if find_tool("ffmpeg") else "ناقص"
-        self.tools_label.configure(text=f"yt-dlp: {yt}  •  FFmpeg: {ff}")
-
-    def _card(self, parent, step: str, title: str, subtitle: str) -> "tk.Frame":
-        card = tk.Frame(
-            parent, bg=self.SURFACE, highlightbackground=self.BORDER, highlightthickness=1
-        )
-        card.pack(fill="x", pady=(0, 8))
-        head = tk.Frame(card, bg=self.SURFACE)
-        head.pack(fill="x", padx=16, pady=(7, 1))
-        tk.Label(
-            head, text=step, bg=self.ACCENT, fg=self.ACCENT_DARK,
-            font=(self.FONT, 13, "bold"), width=3, pady=3,
-        ).pack(side="right")
-        titles = tk.Frame(head, bg=self.SURFACE)
-        titles.pack(side="right", padx=(0, 12), fill="x", expand=True)
-        tk.Label(
-            titles, text=title, bg=self.SURFACE, fg=self.INK,
-            font=(self.FONT, 14, "bold"), anchor="e",
-        ).pack(anchor="e")
-        tk.Label(
-            titles, text=subtitle, bg=self.SURFACE, fg=self.MUTED,
-            font=(self.FONT, 10), anchor="e", justify="right", wraplength=900,
-        ).pack(anchor="e")
-        body = tk.Frame(card, bg=self.SURFACE)
-        body.pack(fill="x", padx=16, pady=(2, 8))
-        return body
-
-    def _field_label(self, parent, text: str) -> None:
-        tk.Label(
-            parent, text=text, bg=self.SURFACE, fg=self.INK,
-            font=(self.FONT, 11, "bold"), anchor="e",
-        ).pack(fill="x", pady=(4, 5))
-
-    def _hint(self, parent, text: str) -> None:
-        tk.Label(
-            parent, text=text, bg=self.SURFACE, fg=self.MUTED,
-            font=(self.FONT, 9), anchor="e", justify="right", wraplength=980,
-        ).pack(fill="x", pady=(6, 0))
-
-    def _button(self, parent, text: str, command, primary: bool = False, width: int | None = None):
-        button = tk.Button(
-            parent, text=text, command=command,
-            bg=self.ACCENT if primary else self.SURFACE_2,
-            fg=self.ACCENT_DARK if primary else self.INK,
-            activebackground="#eda76f" if primary else "#205057",
-            activeforeground=self.ACCENT_DARK if primary else self.INK,
-            disabledforeground="#8aa39e",
-            font=(self.FONT, 12 if primary else 11, "bold"),
-            relief="flat", bd=0, padx=18, pady=7, cursor="hand2",
-            width=width,
-        )
-        return button
-
-    def _entry(self, parent, variable) -> "tk.Entry":
-        return tk.Entry(
-            parent, textvariable=variable, bg="#0e2d30", fg=self.INK,
-            insertbackground=self.INK, relief="flat", font=(self.FONT, 11),
-            justify="left",
-        )
-
-    def _scrollable_tab(self, tab):
-        canvas = tk.Canvas(tab, bg=self.BG, highlightthickness=0, bd=0)
-        scrollbar = ttk.Scrollbar(tab, orient="vertical", command=canvas.yview)
-        canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="left", fill="y")
-        canvas.pack(side="right", fill="both", expand=True)
-        inner = tk.Frame(canvas, bg=self.BG)
-        window = canvas.create_window((0, 0), window=inner, anchor="nw")
-        inner.bind(
-            "<Configure>",
-            lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
-        )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(window, width=event.width),
-        )
-        return inner, canvas
-
-    def _on_mousewheel(self, event) -> None:
-        try:
-            selected = self.notebook.select()
-        except Exception:
-            return
-        canvas = self.download_canvas if selected == str(self.download_tab) else self.compress_canvas
-        if getattr(event, "num", None) == 4:
-            delta = -1
-        elif getattr(event, "num", None) == 5:
-            delta = 1
-        else:
-            delta = -1 if event.delta > 0 else 1
-        canvas.yview_scroll(delta, "units")
-
-
-    def _build_download_tab(self) -> None:
-        inner = self.download_inner
-        inner.configure(padx=2, pady=8)
-
-        body = self._card(
-            inner, "١", "الصق رابط الفيديو",
-            "يوتيوب أو منشور تيليجرام عام. الروابط الخاصة والدعوة تُرفض لحمايتك.",
-        )
-        row = tk.Frame(body, bg=self.SURFACE)
-        row.pack(fill="x")
-        self.url_var = tk.StringVar()
-        self._entry(row, self.url_var).pack(side="left", fill="x", expand=True, ipady=9)
-        self._button(row, "لصق الرابط", self.paste_url).pack(side="right", padx=(10, 0))
-
-        body = self._card(
-            inner, "٢", "اختر مكان الحفظ والجودة",
-            "الجودة الأقل تنزّل أسرع وتستهلك إنترنت أقل. 360p مناسبة للحلقات الطويلة.",
-        )
-        columns = tk.Frame(body, bg=self.SURFACE)
-        columns.pack(fill="x")
-        save_box = tk.Frame(columns, bg=self.SURFACE)
-        save_box.pack(side="right", fill="x", expand=True, padx=(14, 0))
-        self._field_label(save_box, "هيتحفظ فين؟")
-        row = tk.Frame(save_box, bg=self.SURFACE)
-        row.pack(fill="x")
-        self.download_dir_var = tk.StringVar(value=self.default_output())
-        self._entry(row, self.download_dir_var).pack(side="left", fill="x", expand=True, ipady=8)
-        self._button(row, "اختيار مجلد", lambda: self.choose_dir(self.download_dir_var)).pack(
-            side="right", padx=(8, 0)
-        )
-        quality_box = tk.Frame(columns, bg=self.SURFACE, width=300)
-        quality_box.pack(side="left", fill="x")
-        self._field_label(quality_box, "جودة التنزيل")
-        self.quality_var = tk.StringVar(value="حتى 720p")
-        ttk.Combobox(
-            quality_box, textvariable=self.quality_var,
-            values=list(QUALITY_FORMATS), state="readonly", width=24,
-        ).pack(fill="x", ipady=5)
-
-        body = self._card(
-            inner, "٣", "ابدأ التنزيل",
-            "هتشوف التقدم تحت. لو تيليجرام لم يعرض ملفًا، هنقول السبب والحل بدل نجاح كاذب.",
-        )
-        actions = tk.Frame(body, bg=self.SURFACE)
-        actions.pack(fill="x")
-        self.download_button = self._button(actions, "ابدأ التنزيل الآن", self.start_download, primary=True)
-        self.download_button.pack(side="right")
-        self.cancel_button = self._button(actions, "إلغاء", self.cancel)
-        self.cancel_button.pack(side="right", padx=(0, 10))
-        self.cancel_button.configure(state="disabled")
-        tk.Label(
-            actions, text="نزّل فقط ما تملك حق تنزيله.",
-            bg=self.SURFACE, fg=self.MUTED, font=(self.FONT, 10),
-        ).pack(side="left")
-
-    def _build_compress_tab(self) -> None:
-        inner = self.compress_inner
-        inner.configure(padx=2, pady=8)
-
-        body = self._card(
-            inner, "١", "اختر فيديو واحد أو حلقات كثيرة",
-            "الأصل لا يُحذف ولا يُستبدل. كل حلقة هتطلع في ملف مضغوط منفصل.",
-        )
-        choices = tk.Frame(body, bg=self.SURFACE)
-        choices.pack(fill="x")
-        self._button(choices, "ملف واحد", self.choose_video).pack(side="right")
-        self._button(choices, "عدة ملفات", self.choose_videos).pack(side="right", padx=(0, 10))
-        self._button(choices, "مجلد حلقات كامل", self.choose_episode_folder, primary=True).pack(
-            side="right", padx=(0, 10)
-        )
-        self._button(choices, "مسح الاختيار", self.clear_sources).pack(side="left")
-        self.source_var = tk.StringVar()
-        self.selection_info = tk.Label(
-            body,
-            text="لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",
-            bg="#0e2d30", fg=self.TEAL, font=(self.FONT, 11, "bold"),
-            anchor="e", justify="right", padx=12, pady=9,
-        )
-        self.selection_info.pack(fill="x", pady=(12, 6))
-        self.source_list = tk.Listbox(
-            body, height=2, bg="#0e2d30", fg=self.INK,
-            selectbackground=self.ACCENT, selectforeground=self.ACCENT_DARK,
-            relief="flat", font=(self.FONT, 10), activestyle="none",
-        )
-        self.source_list.pack(fill="x")
-
-        body = self._card(
-            inner, "٢", "اختر جودة واحدة لكل الحلقات",
-            "360p أصغر حجمًا ومناسبة للموبايل؛ 720p أوضح. الحجم المستهدف اختياري ولكل ملف.",
-        )
-        columns = tk.Frame(body, bg=self.SURFACE)
-        columns.pack(fill="x")
-        preset_box = tk.Frame(columns, bg=self.SURFACE)
-        preset_box.pack(side="right", fill="x", expand=True, padx=(12, 0))
-        self._field_label(preset_box, "توازن الجودة والحجم")
-        self.preset_var = tk.StringVar(value="متوازن")
-        ttk.Combobox(
-            preset_box, textvariable=self.preset_var,
-            values=list(CRF_PRESETS), state="readonly",
-        ).pack(fill="x", ipady=5)
-        height_box = tk.Frame(columns, bg=self.SURFACE)
-        height_box.pack(side="right", fill="x", expand=True, padx=(12, 0))
-        self._field_label(height_box, "أقصى دقة")
-        self.height_var = tk.StringVar(value="حتى 720p")
-        ttk.Combobox(
-            height_box, textvariable=self.height_var,
-            values=list(HEIGHT_PRESETS), state="readonly",
-        ).pack(fill="x", ipady=5)
-        target_box = tk.Frame(columns, bg=self.SURFACE)
-        target_box.pack(side="left", fill="x", expand=True)
-        self._field_label(target_box, "حجم مستهدف MB لكل ملف (اختياري)")
-        self.target_var = tk.StringVar()
-        self._entry(target_box, self.target_var).pack(fill="x", ipady=8)
-
-        body = self._card(
-            inner, "٣", "اختر مكان الحفظ وابدأ",
-            "هنضغط ملفًا بعد ملف، ولو واحد فشل هنكمل الباقي ونعرض تقريرًا في النهاية.",
-        )
-        row = tk.Frame(body, bg=self.SURFACE)
-        row.pack(fill="x")
-        self.compress_dir_var = tk.StringVar(value=self.default_output())
-        self._entry(row, self.compress_dir_var).pack(side="left", fill="x", expand=True, ipady=8)
-        self._button(row, "اختيار مجلد الحفظ", lambda: self.choose_dir(self.compress_dir_var)).pack(
-            side="right", padx=(8, 0)
-        )
-        actions = tk.Frame(body, bg=self.SURFACE)
-        actions.pack(fill="x", pady=(12, 0))
-        self.compress_button = self._button(actions, "ابدأ الضغط", self.start_compress, primary=True)
-        self.compress_button.pack(side="right")
-        self.cancel_button2 = self._button(actions, "إلغاء المجموعة", self.cancel)
-        self.cancel_button2.pack(side="right", padx=(0, 10))
-        self.cancel_button2.configure(state="disabled")
+        yt = "جاهز ✓" if find_tool("yt-dlp") else "ناقص ✗"
+        ff = "جاهز ✓" if find_tool("ffmpeg") else "ناقص ✗"
+        self.tools_label.configure(text=f"yt-dlp {yt}\nFFmpeg {ff}")
 
     def paste_url(self) -> None:
         try:
@@ -869,7 +893,7 @@ class NazzelApp:
         except tk.TclError:
             messagebox.showinfo(APP_NAME, "الحافظة فارغة. انسخ رابط الفيديو أولًا ثم اضغط لصق.")
 
-    def choose_dir(self, variable: "tk.StringVar") -> None:
+    def choose_dir(self, variable) -> None:
         chosen = filedialog.askdirectory(initialdir=variable.get() or str(Path.home()))
         if chosen:
             variable.set(chosen)
@@ -877,16 +901,17 @@ class NazzelApp:
     def _set_sources(self, sources: list[Path], description: str) -> None:
         self.selected_sources = sources
         self.source_var.set(str(sources[0]) if sources else "")
-        self.source_list.delete(0, "end")
-        total = 0
+        total = sum(source.stat().st_size for source in sources)
+        self.source_list.configure(state="normal")
+        self.source_list.delete("1.0", "end")
         for index, source in enumerate(sources, 1):
-            size = source.stat().st_size
-            total += size
-            self.source_list.insert("end", f"{index}. {source.name}  —  {human_size(size)}")
+            self.source_list.insert(
+                "end", f"{index}. {source.name}  —  {human_size(source.stat().st_size)}\n")
+        self.source_list.configure(state="disabled")
         if sources:
             self.selection_info.configure(
                 text=f"تم اختيار {len(sources)} ملف ({description}) • الحجم الكلي {human_size(total)}",
-                fg=self.TEAL,
+                text_color=self.TEAL,
             )
             self.compress_button.configure(
                 text=f"ابدأ ضغط {len(sources)} ملف" if len(sources) > 1 else "ابدأ ضغط الملف"
@@ -898,7 +923,7 @@ class NazzelApp:
         else:
             self.selection_info.configure(
                 text="لسه ما اخترتش حاجة — ابدأ بزر «مجلد حلقات كامل» لو الحلقات في مجلد واحد.",
-                fg=self.TEAL,
+                text_color=self.TEAL,
             )
             self.compress_button.configure(text="ابدأ الضغط")
 
@@ -938,12 +963,21 @@ class NazzelApp:
 
     def set_status(self, message: str, kind: str = "info") -> None:
         colors = {
-            "info": self.INK,
-            "success": self.TEAL,
-            "error": self.DANGER,
-            "working": self.ACCENT,
+            "info": "#ffffff",
+            "success": "#8fe3c0",
+            "error": "#ffb4a2",
+            "working": "#f0b27a",
         }
-        self.status_label.configure(text=message, fg=colors.get(kind, self.INK))
+        self.status_label.configure(text=message, text_color=colors.get(kind, "#ffffff"))
+
+    def _set_progress(self, percent: float | None) -> None:
+        self.progress.stop()
+        if percent is None:
+            self.progress.configure(mode="indeterminate")
+            self.progress.start()
+        else:
+            self.progress.configure(mode="determinate")
+            self.progress.set(max(0.0, min(100.0, percent)) / 100)
 
     def set_running(self, running: bool) -> None:
         state = "disabled" if running else "normal"
@@ -966,7 +1000,6 @@ class NazzelApp:
             self.log.delete("1.0", f"{lines - 300}.0")
         self.log.see("end")
         self.log.configure(state="disabled")
-
 
     def start_download(self) -> None:
         try:
@@ -1004,7 +1037,6 @@ class NazzelApp:
                 raise NazzelError(
                     "لسه ما اخترتش فيديو. من الخطوة ١ اختر «ملف واحد» أو «عدة ملفات» أو «مجلد حلقات كامل»."
                 )
-            # إعادة تحقق قبل البدء لو ملف اتنقل أو اتحذف بعد الاختيار.
             sources = collect_video_files(sources)
             target_text = self.target_var.get().strip()
             target = float(target_text) if target_text else None
@@ -1025,8 +1057,7 @@ class NazzelApp:
             messagebox.showerror(APP_NAME, str(exc))
             return
         self.set_running(True)
-        self.progress.stop()
-        self.progress.configure(mode="determinate", value=0)
+        self._set_progress(0)
         self.progress_text.configure(text=f"٠ من {len(self.batch_items)}")
         self.log_line(
             f"بدأ ضغط مجموعة: {len(self.batch_items)} ملف، جودة {self.batch_preset}، "
@@ -1041,8 +1072,7 @@ class NazzelApp:
         report = format_batch_report(self.batch_items)
         success = sum(1 for item in self.batch_items if item.status == "success")
         failed = sum(1 for item in self.batch_items if item.status == "failed")
-        self.progress.stop()
-        self.progress.configure(mode="determinate", value=100 if success else 0)
+        self._set_progress(100 if success else 0)
         self.progress_text.configure(text=f"خلص {success} من {len(self.batch_items)}")
         self.set_status(
             f"خلصت المجموعة: نجح {success} من {len(self.batch_items)}"
@@ -1084,8 +1114,7 @@ class NazzelApp:
             self.compress_duration = duration
             total = len(self.batch_items)
             overall = self.batch_index / total * 100
-            self.progress.stop()
-            self.progress.configure(mode="determinate", value=overall)
+            self._set_progress(overall)
             self.progress_text.configure(text=f"ملف {self.batch_index + 1} من {total} • الإجمالي {overall:.0f}%")
             self.set_status(
                 f"جاري ضغط ملف {self.batch_index + 1} من {total}: {item.source.name} "
@@ -1101,7 +1130,6 @@ class NazzelApp:
             return
         self._finish_batch()
 
-
     def run_command(self, command: list[str], kind: str, message: str) -> None:
         if self.process is not None and self.process.poll() is None:
             messagebox.showinfo(APP_NAME, "في عملية شغالة بالفعل. استناها تخلص أو اضغط إلغاء.")
@@ -1109,8 +1137,7 @@ class NazzelApp:
         self.process = None
         self.set_running(True)
         if kind == "download":
-            self.progress.configure(mode="indeterminate")
-            self.progress.start(12)
+            self._set_progress(None)
             self.progress_text.configure(text="جاري التنزيل…")
             self.set_status(message, "working")
             self.log_line(message)
@@ -1158,8 +1185,7 @@ class NazzelApp:
                         self._start_next_batch_item()
                     else:
                         self.set_running(False)
-                        self.progress.stop()
-                        self.progress.configure(mode="determinate", value=0)
+                        self._set_progress(0)
                         self.progress_text.configure(text="حدث خطأ")
                         self.set_status(f"تعذر تشغيل الأداة: {payload}", "error")
                         messagebox.showerror(APP_NAME, str(payload))
@@ -1174,8 +1200,7 @@ class NazzelApp:
                 self.download_lines = self.download_lines[-500:]
             percent = parse_download_percent(line)
             if percent is not None:
-                self.progress.stop()
-                self.progress.configure(mode="determinate", value=percent)
+                self._set_progress(percent)
                 self.progress_text.configure(text=f"{percent:.0f}%")
                 self.set_status(f"جاري التنزيل… {percent:.1f}%", "working")
             self.log_line(line)
@@ -1187,8 +1212,7 @@ class NazzelApp:
                     total = max(len(self.batch_items), 1)
                     overall = (self.batch_index + percent / 100) / total * 100
                     item = self.batch_items[self.batch_index] if self.batch_items else None
-                    self.progress.stop()
-                    self.progress.configure(mode="determinate", value=overall)
+                    self._set_progress(overall)
                     self.progress_text.configure(
                         text=f"ملف {self.batch_index + 1} من {total} • الإجمالي {overall:.0f}%"
                     )
@@ -1239,15 +1263,13 @@ class NazzelApp:
 
         self.set_running(False)
         self.refresh_tools_label()
-        self.progress.stop()
         if was_cancelled:
-            self.progress.configure(mode="determinate", value=0)
+            self._set_progress(0)
             self.progress_text.configure(text="اتلغت")
             self.set_status("اتلغت العملية بطلبك.", "info")
             self.log_line("اتلغت العملية بطلبك")
         elif kind == "compress":
-            # مسار احتياطي لو وصل حدث ضغط خارج مجموعة.
-            self.progress.configure(mode="determinate", value=0)
+            self._set_progress(0)
             self.set_status("انتهى الضغط دون مجموعة نشطة؛ راجع السجل.", "error")
         else:
             output_dir = self.download_output_dir or Path(self.download_dir_var.get()).expanduser()
@@ -1259,7 +1281,7 @@ class NazzelApp:
                 self.download_before,
                 self.download_lines,
             )
-            self.progress.configure(mode="determinate", value=100 if success else 0)
+            self._set_progress(100 if success else 0)
             self.progress_text.configure(text="خلص" if success else "ما نزلش ملف")
             self.set_status(message, "success" if success else "error")
             self.log_line(message)
@@ -1277,7 +1299,6 @@ class NazzelApp:
             self.cancelled = True
             self.set_status("جاري إلغاء المجموعة…", "working")
 
-
     def on_close(self) -> None:
         if self.process is not None:
             if not messagebox.askyesno(APP_NAME, "في عملية شغالة. تقفل وتلغيها؟"):
@@ -1287,10 +1308,12 @@ class NazzelApp:
 
 
 def main() -> int:
-    if tk is None:
-        print("Tkinter غير متاح في نسخة Python دي.", file=sys.stderr)
+    if tk is None or ctk is None:
+        print("واجهة Tkinter/CustomTkinter غير متاحة في نسخة Python دي.", file=sys.stderr)
         return 2
-    root = tk.Tk()
+    ctk.set_appearance_mode("light")
+    ctk.set_default_color_theme("green")
+    root = ctk.CTk()
     NazzelApp(root)
     root.mainloop()
     return 0
