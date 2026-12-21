@@ -315,6 +315,39 @@ class ValidationTests(unittest.TestCase):
             self.assertFalse(part.exists())
             self.assertFalse(app.remove_file_quietly(part))
 
+    def test_v017_estimate_reacts_to_resolution_quality_speed_and_target(self):
+        source = 153 * 1024 * 1024
+        duration = 22 * 60
+        estimates = {
+            height: app.estimate_compress_bytes(source, duration, height, "أصغر حجم", "سريع")
+            for height in ("حتى 720p", "حتى 480p", "حتى 360p")
+        }
+        self.assertGreater(estimates["حتى 720p"], estimates["حتى 480p"])
+        self.assertGreater(estimates["حتى 480p"], estimates["حتى 360p"])
+        self.assertGreater(
+            app.estimate_compress_bytes(source, duration, "حتى 480p", "جودة عالية", "سريع"),
+            app.estimate_compress_bytes(source, duration, "حتى 480p", "أصغر حجم", "سريع"),
+        )
+        self.assertGreater(
+            app.estimate_compress_bytes(source, duration, "حتى 480p", "متوازن", "سريع"),
+            app.estimate_compress_bytes(source, duration, "حتى 480p", "متوازن", "أصغر حجم"),
+        )
+        self.assertEqual(
+            app.estimate_compress_bytes(source, duration, "حتى 720p", "متوازن", "سريع", 50),
+            50 * 1024 * 1024,
+        )
+        self.assertEqual(app.parse_target_mb(" 50,5 "), 50.5)
+        self.assertIsNone(app.parse_target_mb(""))
+        with self.assertRaises(app.NazzelError):
+            app.parse_target_mb("abc")
+        source_text = Path(app.__file__).read_text(encoding="utf-8")
+        self.assertEqual(app.APP_VERSION, "0.1.7")
+        self.assertIn('variable.trace_add("write"', source_text)
+        self.assertIn('self.target_var.trace_add("write"', source_text)
+        self.assertIn("حلقة واحدة في نفس الوقت: أخف على الجهاز", source_text)
+        self.assertIn("حلقتان معًا: قد تخلص المجموعة أسرع", source_text)
+        self.assertIn("أبطأ وضع، ويحاول يطلع أصغر ملف", source_text)
+
 
 if __name__ == "__main__":
     unittest.main()

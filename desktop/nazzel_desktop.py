@@ -26,7 +26,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.6"
+APP_VERSION = "0.1.7"
 WINDOWS_BELOW_NORMAL = 0x00004000
 
 
@@ -91,7 +91,15 @@ QUALITY_FORMATS = {
 }
 CRF_PRESETS = {"جودة عالية": 20, "متوازن": 24, "حجم أصغر": 28, "أصغر حجم": 32}
 SPEED_PRESETS = {"سريع": "veryfast", "متوازن": "fast", "أصغر حجم": "medium"}
-SPEED_NOTES = {"سريع": "أسرع بكتير وحجم أكبر شوية", "متوازن": "سرعة وحجم متوازنين", "أصغر حجم": "أبطأ وحجم أصغر"}
+SPEED_NOTES = {
+    "سريع": "سريع: يخلص أسرع، والجودة أقل شوية، والحجم قد يكون أكبر قليلًا.",
+    "متوازن": "متوازن: وقت أطول من السريع، وتفاصيل أوضح، وحجم وسط.",
+    "أصغر حجم": "أصغر حجم: أبطأ وضع، ويحاول يطلع أصغر ملف ممكن بجودة مقبولة.",
+}
+PARALLEL_NOTES = {
+    "١": "حلقة واحدة في نفس الوقت: أخف على الجهاز، وهي الاختيار الأفضل للابتوب الضعيف.",
+    "٢": "حلقتان معًا: قد تخلص المجموعة أسرع على جهاز قوي، لكنها تستهلك معالجًا وذاكرة أكثر وتثقل الجهاز الضعيف.",
+}
 HEIGHT_PRESETS = {"الدقة الأصلية": None, "حتى 1080p": 1080, "حتى 720p": 720, "حتى 480p": 480, "حتى 360p": 360}
 
 
@@ -412,14 +420,51 @@ def planned_video_kbps(source_bytes: int, duration: float | None, max_height_lab
     return max(150, int(cap))
 
 
-def estimate_compress_bytes(source_bytes: int, duration: float | None, max_height_label: str, preset: str) -> int | None:
-    if not duration or duration <= 0:
+def estimate_compress_bytes(
+    source_bytes: int,
+    duration: float | None,
+    max_height_label: str,
+    preset: str,
+    speed: str = "سريع",
+    target_mb: float | None = None,
+) -> int | None:
+    """Estimate from quality, resolution, speed and optional target.
+
+    The encoder cap alone can be identical at 720p/480p/360p for an
+    already-efficient source, which made the displayed estimate look
+    frozen. Expected bitrate therefore also follows the chosen
+    resolution; speed makes only a small efficiency adjustment because
+    its main effect is processing time and detail retention."""
+    if target_mb is not None:
+        if target_mb <= 0:
+            return None
+        return int(target_mb * 1024 * 1024)
+    if not duration or duration <= 0 or source_bytes <= 0:
         return None
-    kbps = planned_video_kbps(source_bytes, duration, max_height_label, preset)
-    if kbps is None:
-        return None
+    height = HEIGHT_PRESETS.get(max_height_label)
+    resolution_kbps = RESOLUTION_BITRATE_KBPS.get(height or 1080, 4000)
+    quality_scale = {"جودة عالية": 0.75, "متوازن": 0.5, "حجم أصغر": 0.38, "أصغر حجم": 0.28}.get(preset, 0.5)
+    source_factor = {"جودة عالية": 0.8, "متوازن": 0.6, "حجم أصغر": 0.45, "أصغر حجم": 0.35}.get(preset, 0.6)
+    source_kbps = source_bytes * 8 / duration / 1000
+    kbps = min(resolution_kbps * quality_scale, source_kbps * source_factor)
+    kbps *= {"سريع": 1.05, "متوازن": 1.0, "أصغر حجم": 0.95}.get(speed, 1.0)
+    kbps = max(120.0, kbps)
     audio = 64 if kbps < 400 else 96 if kbps < 800 else 128
     return int((kbps + audio) * 1000 / 8 * duration)
+
+
+def parse_target_mb(raw: str) -> float | None:
+    """Return None for blank, raise NazzelError for an invalid target."""
+    text = (raw or "").strip().replace(",", ".")
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError as exc:
+        raise NazzelError("الحجم المستهدف لازم يكون رقمًا بالم MB، مثل 50.") from exc
+    if value <= 0:
+        raise NazzelError("الحجم المستهدف لازم يكون أكبر من صفر.")
+    return value
 
 
 def saving_warning(source_bytes: int, estimated: int | None) -> str:
@@ -987,6 +1032,8 @@ class NazzelApp:
         self.batch_paused_total = 0.0
         self.subtitle_retried = False
         self.probe_token = 0
+        self._estimate_after_id = None
+        self._duration_cache: dict[tuple[str, int, int], float | None] = {}
         self.parallel_processes: list = []
         self.item_percents: dict[int, float] = {}
         self.current_encoder = 'libx264'
@@ -1144,8 +1191,10 @@ class NazzelApp:
     def _pick_chip(self, group, variable, option):
         variable.set(option)
         self._paint_chips(group, option)
-        if group in {"height", "preset"} and self.selected_sources:
-            self._schedule_compress_estimate(self.selected_sources)
+        if group == "speed" and hasattr(self, "speed_note_label"):
+            self.speed_note_label.configure(text=rtl_text(SPEED_NOTES.get(option, "")))
+        if group == "parallel" and hasattr(self, "parallel_note_label"):
+            self.parallel_note_label.configure(text=rtl_text(PARALLEL_NOTES.get(option, "")))
 
     def _paint_chips(self, group, selected):
         for option, btn in self._chip_groups.get(group, []):
@@ -1418,13 +1467,16 @@ class NazzelApp:
         self.label(body, "توازن الجودة والحجم", 13, weight="bold").grid(sticky="e", pady=(0, 8))
         self.preset_var = tk.StringVar(value="متوازن")
         self.chips(body, "preset", list(CRF_PRESETS), self.preset_var, columns=4)
-        self.label(body, "وضع السرعة — «سريع» هو الافتراضي، و«أصغر حجم» أبطأ", 13, weight="bold").grid(sticky="e", pady=(14, 8))
+        self.label(body, "وضع السرعة — بيأثر أساسًا في الوقت والجودة، وتأثيره في الحجم بسيط", 13, weight="bold").grid(sticky="e", pady=(14, 8))
         self.speed_var = tk.StringVar(value="سريع")
         self.chips(body, "speed", list(SPEED_PRESETS), self.speed_var, columns=3)
-        self.label(body, "سبب البطء غالبًا: إعادة ترميز كل إطار. وضع سريع يستخدم كارت الشاشة إن متاح (NVENC/QSV/AMF) أو preset أسرع، بخيوط محسوبة تسيب الجهاز يتنفس.", 12, self.MUTED, wraplength=680).grid(sticky="e", pady=(8, 0))
-        self.label(body, "حلقات في نفس الوقت (٢ أسرع مع كارت شاشة، و١ أخف على جهاز ضعيف)", 13, weight="bold").grid(sticky="e", pady=(14, 8))
+        self.speed_note_label = self.label(body, SPEED_NOTES["سريع"], 12, self.MUTED, wraplength=680)
+        self.speed_note_label.grid(sticky="e", pady=(8, 0))
+        self.label(body, "كم حلقة تضغط في نفس الوقت؟", 13, weight="bold").grid(sticky="e", pady=(14, 8))
         self.parallel_var = tk.StringVar(value="١")
         self.chips(body, "parallel", ["١", "٢"], self.parallel_var, columns=2)
+        self.parallel_note_label = self.label(body, PARALLEL_NOTES["١"], 12, self.MUTED, wraplength=680)
+        self.parallel_note_label.grid(sticky="e", pady=(8, 0))
         self.label(body, "أقصى دقة", 13, weight="bold").grid(sticky="e", pady=(14, 8))
         self.height_var = tk.StringVar(value="حتى 720p")
         self.chips(body, "height", list(HEIGHT_PRESETS), self.height_var, columns=5)
@@ -1433,6 +1485,9 @@ class NazzelApp:
         self.target_var = tk.StringVar()
         target = self.entry(body, self.target_var, "مثال: 50")
         target.grid(sticky="ew")
+        for variable in (self.preset_var, self.speed_var, self.height_var):
+            variable.trace_add("write", lambda *_args: self._refresh_compress_estimate())
+        self.target_var.trace_add("write", lambda *_args: self._refresh_compress_estimate(debounce=True))
 
         body = self.card(
             page, "٣", "اختر مكان الحفظ وابدأ",
@@ -1655,13 +1710,44 @@ class NazzelApp:
         if chosen:
             variable.set(chosen)
 
+    def _refresh_compress_estimate(self, debounce: bool = False) -> None:
+        """Recalculate immediately after any estimate-affecting change.
+
+        Typing a target is debounced briefly; every run increments the
+        token, so a slower stale calculation can never overwrite the
+        estimate for the settings currently on screen."""
+        if not getattr(self, "selected_sources", None):
+            return
+        if self._estimate_after_id is not None:
+            try:
+                self.root.after_cancel(self._estimate_after_id)
+            except Exception:
+                pass
+            self._estimate_after_id = None
+        if debounce:
+            self.probe_token += 1  # invalidate any in-flight result now
+            self._estimate_after_id = self.root.after(
+                350, lambda: self._schedule_compress_estimate(list(self.selected_sources)))
+            return
+        self._schedule_compress_estimate(list(self.selected_sources))
+
     def _schedule_compress_estimate(self, sources: list[Path]) -> None:
+        self._estimate_after_id = None
         self.probe_token += 1
         token = self.probe_token
         height_label = self.height_var.get()
         preset_label = self.preset_var.get()
+        speed_label = self.speed_var.get()
+        try:
+            target_mb = parse_target_mb(self.target_var.get())
+        except NazzelError as exc:
+            if hasattr(self, "compress_estimate_label"):
+                self.compress_estimate_label.configure(text=rtl_text(str(exc)))
+            return
         if hasattr(self, "compress_estimate_label"):
-            self.compress_estimate_label.configure(text=rtl_text("جاري حساب الحجم المتوقع في الخلفية…"))
+            self.compress_estimate_label.configure(text=rtl_text(
+                f"جاري حساب الحجم المتوقع… ({preset_label} • {height_label} • {speed_label}"
+                + (f" • مستهدف {target_mb:g} MB لكل ملف" if target_mb else "") + ")"))
         def work():
             ffprobe = find_tool("ffprobe")
             estimates = []
@@ -1669,10 +1755,15 @@ class NazzelApp:
                 if token != self.probe_token:
                     return
                 try:
-                    dur = probe_duration_seconds(ffprobe, src)
-                    est = estimate_compress_bytes(src.stat().st_size, dur, height_label, preset_label)
+                    stat = src.stat()
+                    cache_key = (str(src), stat.st_size, stat.st_mtime_ns)
+                    if cache_key not in self._duration_cache:
+                        self._duration_cache[cache_key] = probe_duration_seconds(ffprobe, src)
+                    dur = self._duration_cache[cache_key]
+                    est = estimate_compress_bytes(
+                        stat.st_size, dur, height_label, preset_label, speed_label, target_mb)
                     if est:
-                        estimates.append((src.stat().st_size, est))
+                        estimates.append((stat.st_size, est))
                 except OSError:
                     continue
             if token == self.probe_token:
@@ -2322,7 +2413,7 @@ class NazzelApp:
                     if token == self.probe_token and estimates and hasattr(self, "compress_estimate_label"):
                         before = sum(a for a, _ in estimates); after = sum(b for _, b in estimates)
                         self.compress_estimate_label.configure(
-                            text=rtl_text(f"تقدير قبل البدء: {human_size(before)} ← حوالي {human_size(after)}. " + saving_warning(before, after)))
+                            text=rtl_text(f"تقدير قبل البدء ({self.preset_var.get()} • {self.height_var.get()} • {self.speed_var.get()}): {human_size(before)} ← حوالي {human_size(after)}. " + saving_warning(before, after)))
                 elif event == "estimate":
                     total, unknown = payload
                     self.estimated_total = total; self.estimated_unknown = unknown
