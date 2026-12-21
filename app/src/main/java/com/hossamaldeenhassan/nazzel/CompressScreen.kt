@@ -152,9 +152,9 @@ fun CompressCard() {
     }
 
     val presets = listOf(
-        CompressPreset.HIGH to R.string.compress_preset_high,
-        CompressPreset.BALANCED to R.string.compress_preset_balanced,
-        CompressPreset.SMALL to R.string.compress_preset_small
+        Triple(CompressPreset.HIGH, R.string.compress_preset_high, R.string.compress_preset_high_note),
+        Triple(CompressPreset.BALANCED, R.string.compress_preset_balanced, R.string.compress_preset_balanced_note),
+        Triple(CompressPreset.SMALL, R.string.compress_preset_small, R.string.compress_preset_small_note)
     )
     val heights = listOf(
         0 to R.string.compress_height_original,
@@ -548,7 +548,7 @@ fun CompressCard() {
                 style = MaterialTheme.typography.labelLarge
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                presets.forEachIndexed { i, (_, res) ->
+                presets.forEachIndexed { i, (_, res, _) ->
                     FilterChip(
                         selected = presetIndex == i,
                         onClick = { if (!running) presetIndex = i },
@@ -556,6 +556,10 @@ fun CompressCard() {
                     )
                 }
             }
+            Text(
+                stringResource(presets[presetIndex].third),
+                style = MaterialTheme.typography.bodySmall, color = NazzelColors.Muted
+            )
             Spacer(Modifier.height(10.dp))
             Text(
                 stringResource(R.string.compress_resolution),
@@ -580,6 +584,41 @@ fun CompressCard() {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                 modifier = Modifier.fillMaxWidth()
             )
+            val estimateItems = items.filter { it.uri != null && it.status != "failed" && it.sizeBytes > 0L }
+            if (estimateItems.isNotEmpty()) {
+                val preset = presets[presetIndex].first
+                val capFactor = when (preset) {
+                    CompressPreset.HIGH -> 0.7
+                    CompressPreset.BALANCED -> 0.55
+                    CompressPreset.SMALL -> 0.3
+                }
+                val resolutionCapFactor = when (preset) {
+                    CompressPreset.HIGH -> 0.85
+                    CompressPreset.BALANCED -> 0.5
+                    CompressPreset.SMALL -> 0.3
+                }
+                val target = normalizeDigitsInput(targetText).trim().toDoubleOrNull()
+                val before = estimateItems.sumOf { it.sizeBytes }
+                val after = estimateItems.sumOf { item ->
+                    estimateCompressBytes(
+                        item.sizeBytes, item.durationMs, item.width, item.height,
+                        heights[heightIndex].first, preset.bitsPerPixel,
+                        preset.audioKbps, capFactor, resolutionCapFactor, target
+                    )
+                }
+                if (after > 0L) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        stringResource(
+                            R.string.compress_estimate,
+                            compressHumanSize(before), compressHumanSize(after)
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = NazzelColors.Teal
+                    )
+                }
+            }
         }
 
         NazzelCard(

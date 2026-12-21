@@ -141,12 +141,63 @@ fun duplicateOf(
     return null
 }
 
+fun truncateUtf8Bytes(text: String, maxBytes: Int): String {
+    val bytes = text.toByteArray(Charsets.UTF_8)
+    if (bytes.size <= maxBytes) return text
+    return String(bytes, 0, maxBytes, Charsets.UTF_8)
+        .replace("\uFFFD", "").trimEnd()
+}
+
+/** Preserve Arabic/Chinese titles; replace only filesystem-illegal chars. */
 fun sanitizeFileBase(raw: String): String =
-    raw.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), " ")
-        .replace(Regex("\\s+"), " ")
-        .trim().trim('.')
-        .take(70)
-        .ifBlank { "video" }
+    truncateUtf8Bytes(
+        raw.replace(Regex("[\\/:*?\"<>|\p{Cntrl}]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim().trim('.'),
+        180
+    ).ifBlank { "video" }
+
+/** yt-dlp template: original Unicode title (160 UTF-8 bytes) plus video id. */
+fun downloadTitleTemplate(): String = "%(title).160B [%(id)s].%(ext)s"
+
+/**
+ * Live compression estimate for Android. Resolution and quality are the
+ * main size drivers; the preset also carries the speed trade-off (fast
+ * caps frame rate, smallest keeps it and is slower). Target overrides.
+ */
+fun estimateCompressBytes(
+    sourceBytes: Long,
+    durationMs: Long,
+    width: Int,
+    height: Int,
+    maxHeight: Int,
+    bitsPerPixel: Double,
+    audioKbps: Int,
+    sourceCapFactor: Double,
+    resolutionCapFactor: Double = 1.0,
+    targetMb: Double? = null
+): Long {
+    if (targetMb != null) {
+        return if (targetMb > 0) (targetMb * 1024.0 * 1024.0).toLong() else 0L
+    }
+    if (sourceBytes <= 0L || durationMs <= 0L) return 0L
+    val sourceShort = minOf(width, height).takeIf { it > 0 } ?: maxHeight.takeIf { it > 0 } ?: 720
+    val scale = if (maxHeight > 0) minOf(1.0, maxHeight.toDouble() / sourceShort) else 1.0
+    val outWidth = maxOf(2, ((width.takeIf { it > 0 } ?: 1280) * scale).toInt())
+    val outHeight = maxOf(2, ((height.takeIf { it > 0 } ?: 720) * scale).toInt())
+    var videoBps = outWidth.toDouble() * outHeight * 30.0 * bitsPerPixel
+    val sourceTotalBps = sourceBytes * 8.0 * 1000.0 / durationMs
+    val sourceVideoBps = maxOf(80_000.0, sourceTotalBps - audioKbps * 1000.0)
+    videoBps = minOf(videoBps, sourceVideoBps * sourceCapFactor)
+    val resolutionCap = when {
+        maxHeight in 1..360 -> 650_000.0
+        maxHeight in 361..480 -> 1_000_000.0
+        maxHeight in 481..720 -> 2_000_000.0
+        else -> 4_000_000.0
+    }
+    videoBps = minOf(videoBps, resolutionCap * resolutionCapFactor).coerceIn(80_000.0, 20_000_000.0)
+    return ((videoBps + audioKbps * 1000.0) * durationMs / 8000.0).toLong()
+}
 
 /** Optional organised episode naming, e.g. "مسلسل كذا - الحلقة 03". */
 fun episodeName(series: String, startNumber: Int, index: Int, arabic: Boolean): String {

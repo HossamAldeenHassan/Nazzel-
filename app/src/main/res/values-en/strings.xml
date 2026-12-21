@@ -93,10 +93,14 @@
     <string name="compress_pick">Pick a video</string>
     <string name="compress_link_hint">Paste a public link (e.g. a public Telegram post)</string>
     <string name="compress_link_note">Works with public links yt-dlp can read. Private Telegram links or links needing sign-in will not work.</string>
-    <string name="compress_quality">Quality</string>
-    <string name="compress_preset_high">Fast</string>
+    <string name="compress_quality">Quality and speed</string>
+    <string name="compress_preset_high">Faster / higher quality</string>
     <string name="compress_preset_balanced">Balanced</string>
-    <string name="compress_preset_small">Smallest size</string>
+    <string name="compress_preset_small">Smallest / slower</string>
+    <string name="compress_preset_high_note">Faster on the phone with higher quality, but a larger file. Quality and resolution drive size most.</string>
+    <string name="compress_preset_balanced_note">Balanced: middle time and size, with clearer detail than smallest.</string>
+    <string name="compress_preset_small_note">Smallest file but slower; choose it when saving space matters more than time.</string>
+    <string name="compress_estimate">Estimate before starting: %1$s to about %2$s. Updates immediately with quality, resolution and target size.</string>
     <string name="compress_resolution">Max resolution</string>
     <string name="compress_height_original">Original</string>
     <string name="compress_height_720">720p</string>

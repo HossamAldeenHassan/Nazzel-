@@ -15,8 +15,8 @@ android {
         applicationId = "com.hossamaldeenhassan.nazzel"
         minSdk = 24
         targetSdk = 36
-        versionCode = 9
-        versionName = if (withFfmpeg) "0.2.0" else "0.2.0-slim"
+        versionCode = 10
+        versionName = if (withFfmpeg) "0.2.1" else "0.2.1-slim"
         buildConfigField("boolean", "HAS_FFMPEG", withFfmpeg.toString())
     }
 
@@ -83,6 +83,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.activity:activity-compose:1.13.1")
 

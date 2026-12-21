@@ -315,11 +315,11 @@ object Engine {
         val work = File(ctx.cacheDir, "dl/" + System.currentTimeMillis())
         if (!work.mkdirs()) throw NazzelError(R.string.err_save, "cannot create work dir " + work)
         val req = YoutubeDLRequest(url)
-        req.addOption("-o", work.absolutePath + "/%(title).80s.%(ext)s")
+        req.addOption("-o", work.absolutePath + "/" + downloadTitleTemplate())
         req.addOption("-f", selector(q))
         req.addOption("--no-mtime")
         addCommonOptions(req, url, tiktokBrowserHeaders = isTikTokUrl(url))
-        req.addOption("--restrict-filenames")
+        req.addOption("--windows-filenames") // keep Arabic/Chinese; replace illegal chars only
         req.addOption("--max-filesize", "4G")
         if (BuildConfig.HAS_FFMPEG) {
             req.addOption("--ffmpeg-location", ffmpegPath(ctx))

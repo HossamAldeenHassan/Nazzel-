@@ -102,10 +102,14 @@
     <string name="compress_pick">اختر فيديو</string>
     <string name="compress_link_hint">ألصق رابطًا عامًا (مثل منشور Telegram عام)</string>
     <string name="compress_link_note">يشتغل مع الروابط العامة اللي يقدر yt-dlp يقراها. روابط Telegram الخاصة أو اللي تحتاج تسجيل دخول مش هتشتغل.</string>
-    <string name="compress_quality">الجودة</string>
-    <string name="compress_preset_high">سريع</string>
+    <string name="compress_quality">الجودة والسرعة</string>
+    <string name="compress_preset_high">أسرع / جودة أعلى</string>
     <string name="compress_preset_balanced">متوازن</string>
-    <string name="compress_preset_small">أصغر حجم</string>
+    <string name="compress_preset_small">أصغر حجم / أبطأ</string>
+    <string name="compress_preset_high_note">أسرع على الهاتف وجودة أعلى، لكن الحجم أكبر. الدقة والجودة هما المؤثر الأساسي في الحجم.</string>
+    <string name="compress_preset_balanced_note">متوازن: وقت وحجم وسط، وتفاصيل أوضح من أصغر حجم.</string>
+    <string name="compress_preset_small_note">أصغر حجم لكنه أبطأ؛ اختره لما توفير المساحة أهم من الوقت.</string>
+    <string name="compress_estimate">تقدير قبل البدء: %1$s ← حوالي %2$s. بيتحدث فورًا مع الجودة والدقة والحجم المستهدف.</string>
     <string name="compress_resolution">الدقة القصوى</string>
     <string name="compress_height_original">الأصلية</string>
     <string name="compress_height_720">720p</string>
