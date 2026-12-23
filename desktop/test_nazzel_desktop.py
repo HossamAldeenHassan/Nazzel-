@@ -344,7 +344,7 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(app.NazzelError):
             app.parse_target_mb("abc")
         source_text = Path(app.__file__).read_text(encoding="utf-8")
-        self.assertEqual(app.APP_VERSION, "0.1.9")
+        self.assertEqual(app.APP_VERSION, "0.1.10")
         self.assertIn('variable.trace_add("write"', source_text)
         self.assertIn('self.target_var.trace_add("write"', source_text)
         self.assertIn("حلقة واحدة في نفس الوقت: أخف على الجهاز", source_text)
@@ -550,6 +550,19 @@ class JsRuntimeTests(unittest.TestCase):
                 self.assertEqual(discover.call_count, 2)
             finally:
                 app._js_runtime_cache = app._JS_RUNTIME_UNSET
+
+    def test_v0110_gpu_encoders_have_bitrate_cap_and_honest_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "episode.mp4"; src.write_bytes(b"x" * 1024)
+            for encoder in ("h264_qsv", "h264_amf", "h264_nvenc", "libx264"):
+                cmd, _ = app.build_compress_command(
+                    app.CompressRequest(src, Path(tmp), "حجم أصغر", "حتى 480p", None, "متوازن", encoder),
+                    Path("ffmpeg"), 3600)
+                self.assertIn("-maxrate", cmd, encoder)
+                self.assertIn("-bufsize", cmd, encoder)
+        text = Path(app.__file__).read_text(encoding="utf-8")
+        self.assertIn("after * 0.85", text); self.assertIn("after * 1.45", text)
+        self.assertIn("حركة المشاهد وFPS وكودك المصدر والمشفر", text)
 
 
 if __name__ == "__main__":

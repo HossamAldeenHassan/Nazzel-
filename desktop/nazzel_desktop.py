@@ -28,7 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.9"
+APP_VERSION = "0.1.10"
 WINDOWS_BELOW_NORMAL = 0x00004000
 
 
@@ -559,11 +559,16 @@ def build_compress_command(
         cap = planned_video_kbps(source.stat().st_size, duration_seconds, req.max_height_label, req.preset)
         command += ["-rc", "vbr", "-cq", str(CRF_PRESETS[req.preset]), "-b:v", f"{cap}k",
                     "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
-    elif encoder == "h264_qsv":
-        command += ["-global_quality", str(CRF_PRESETS[req.preset])]
-    elif encoder == "h264_amf":
-        command += ["-rc", "cqp", "-qp_i", str(CRF_PRESETS[req.preset]),
-                    "-qp_p", str(CRF_PRESETS[req.preset])]
+    elif encoder in {"h264_qsv", "h264_amf"}:
+        # GPU encoders need the same bitrate ceiling as libx264/NVENC;
+        # quality-only QSV/AMF overshot the estimate by ~40MB on a fast PC.
+        cap = planned_video_kbps(source.stat().st_size, duration_seconds, req.max_height_label, req.preset)
+        if encoder == "h264_qsv":
+            command += ["-global_quality", str(CRF_PRESETS[req.preset])]
+        else:
+            command += ["-rc", "cqp", "-qp_i", str(CRF_PRESETS[req.preset]),
+                        "-qp_p", str(CRF_PRESETS[req.preset])]
+        command += ["-b:v", f"{cap}k", "-maxrate", f"{cap}k", "-bufsize", f"{cap * 2}k"]
     else:
         cap = planned_video_kbps(source.stat().st_size, duration_seconds, req.max_height_label, req.preset)
         command += ["-crf", str(CRF_PRESETS[req.preset]),
@@ -2633,7 +2638,7 @@ class NazzelApp:
                     if token == self.probe_token and estimates and hasattr(self, "compress_estimate_label"):
                         before = sum(a for a, _, _ in estimates); after = sum(b for _, b, _ in estimates)
                         total_duration = sum(d for _, _, d in estimates)
-                        low = int(after * 0.94); high = int(after * 1.08)
+                        low = int(after * 0.85); high = int(after * 1.45)
                         time_range = estimate_time_range_seconds(total_duration, self.speed_var.get())
                         time_text = (f" الوقت المتوقع تقريبًا {format_minutes_range(*time_range)}."
                                      if time_range else "")
@@ -2644,7 +2649,8 @@ class NazzelApp:
                                 f"تقدير قبل البدء ({self.preset_var.get()} • {self.height_var.get()} • {self.speed_var.get()}): "
                                 f"{human_size(before)} ← غالبًا بين {human_size(low)} و{human_size(high)} "
                                 f"(الأقرب حوالي {human_size(after)}). "
-                                + saving_warning(before, after) + time_text + warn))
+                                + saving_warning(before, after) + time_text + warn +
+                                " الناتج الفعلي يختلف حسب حركة المشاهد وFPS وكودك المصدر والمشفر."))
                 elif event == "estimate":
                     total, unknown = payload
                     self.estimated_total = total; self.estimated_unknown = unknown
