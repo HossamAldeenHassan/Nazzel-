@@ -157,8 +157,19 @@ fun sanitizeFileBase(raw: String): String =
         180
     ).ifBlank { "video" }
 
-/** yt-dlp template: original Unicode title (160 UTF-8 bytes) plus video id. */
-fun downloadTitleTemplate(): String = "%(title).160B [%(id)s].%(ext)s"
+/**
+ * Short, filesystem-safe temporary template. Long titles with brackets can
+ * make yt-dlp's .part rename fail on Android; the readable title is applied
+ * only when publishing the finished file.
+ */
+fun downloadTitleTemplate(): String = "nazzel-%(id).40s-%(format_id).20s.%(ext)s"
+
+/** Readable final name: sanitised title capped at 120 UTF-8 bytes plus id. */
+fun readableFinalName(title: String, tempName: String, ext: String): String {
+    val id = tempName.removePrefix("nazzel-").substringBefore('-').takeIf { it.isNotBlank() }
+    val base = truncateUtf8Bytes(sanitizeFileBase(title), 120).trim().ifBlank { "video" }
+    return if (id == null) "$base.$ext" else "$base [$id].$ext"
+}
 
 /**
  * Live compression estimate for Android. Resolution and quality are the

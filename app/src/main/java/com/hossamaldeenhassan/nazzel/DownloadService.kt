@@ -197,7 +197,8 @@ class DownloadService : Service() {
                       try {
                         val outcome = Engine.download(
                             this@DownloadService, url, Quality(height, audio, 0L),
-                            displayNameBase = names.getOrNull(i)?.takeIf { it.isNotBlank() }
+                            displayNameBase = names.getOrNull(i)?.takeIf { it.isNotBlank() },
+                            sourceTitle = initial[i].title.takeIf { it.isNotBlank() }
                         ) { pct ->
                             updateItem(i) { it.copy(progress = pct) }
                             val overall = DownloadBus.state.value.progress

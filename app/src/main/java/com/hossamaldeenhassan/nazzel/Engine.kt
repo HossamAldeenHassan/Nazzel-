@@ -306,16 +306,19 @@ object Engine {
         rawUrl: String,
         q: Quality,
         displayNameBase: String? = null,
+        sourceTitle: String? = null,
         onStage: (Int) -> Unit
     ): DownloadOutcome = withContext(Dispatchers.IO) {
         val url = validateUrl(rawUrl)
         ensureInit(ctx, updateToolForNetwork = true)
-        // Internal cache only: partial downloads are not exposed through
-        // shared/external storage while they are being produced.
-        val work = File(ctx.cacheDir, "dl/" + System.currentTimeMillis())
-        if (!work.mkdirs()) throw NazzelError(R.string.err_save, "cannot create work dir " + work)
+        // App-private files dir (not cache): Android may purge cache
+        // mid-download, which deletes the .part file before yt-dlp renames it.
+        val work = File(ctx.filesDir, "dl/" + System.currentTimeMillis())
+        if (!work.mkdirs() && !work.isDirectory) throw NazzelError(R.string.err_save, "cannot create work dir " + work)
+        fun buildRequest(noPart: Boolean): YoutubeDLRequest {
         val req = YoutubeDLRequest(url)
         req.addOption("-o", work.absolutePath + "/" + downloadTitleTemplate())
+        if (noPart) req.addOption("--no-part")
         req.addOption("-f", selector(q))
         req.addOption("--no-mtime")
         addCommonOptions(req, url, tiktokBrowserHeaders = isTikTokUrl(url))
@@ -330,9 +333,12 @@ object Engine {
                 req.addOption("--merge-output-format", "mp4")
             }
         }
+        return req
+        }
         AppLog.add("DL", "start " + selector(q) + " -> " + work.name)
-        try {
-            YoutubeDL.getInstance().execute(req, "nazzel-" + System.currentTimeMillis()) { p, _eta, line ->
+        fun runOnce(noPart: Boolean) {
+            if (!work.mkdirs() && !work.isDirectory) throw NazzelError(R.string.err_save, "cannot create work dir " + work)
+            YoutubeDL.getInstance().execute(buildRequest(noPart), "nazzel-" + System.currentTimeMillis()) { p, _eta, line ->
                 if (line.isNotBlank() && !line.contains("[download]") && !line.contains("WARNING:")) AppLog.add("DL", line.take(200))
                 val pct = when {
                     p.isNaN() || p <= 0f -> 0
@@ -340,6 +346,19 @@ object Engine {
                     else -> p.toInt()
                 }
                 onStage(pct.coerceIn(0, 100))
+            }
+        }
+        try {
+            try {
+                runOnce(noPart = false)
+            } catch (t: Throwable) {
+                val msg = t.message.orEmpty()
+                if (!msg.contains("Unable to rename", true) && !msg.contains("No such file", true)) throw t
+                // .part vanished before rename: retry once writing directly.
+                AppLog.add("DL", "rename failed, retrying with --no-part")
+                work.listFiles()?.forEach { runCatching { it.delete() } }
+                if (!work.mkdirs() && !work.isDirectory) throw t
+                runOnce(noPart = true)
             }
         } catch (e: CancellationException) {
             runCatching { work.deleteRecursively() }
@@ -367,6 +386,8 @@ object Engine {
             // again, and the real produced extension is always kept.
             val wantedName = displayNameBase?.takeIf { it.isNotBlank() }?.let {
                 sanitizeFileBase(it) + "." + produced.extension.lowercase()
+            } ?: sourceTitle?.takeIf { it.isNotBlank() }?.let {
+                readableFinalName(it, produced.name, produced.extension.lowercase())
             }
             val uri = publish(ctx, produced, q.audioOnly, displayName = wantedName)
             DownloadOutcome(

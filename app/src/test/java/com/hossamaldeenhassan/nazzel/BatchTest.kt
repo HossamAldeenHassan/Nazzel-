@@ -14,7 +14,11 @@ class BatchTest {
         assertTrue(clean.contains("單依純"))
         assertTrue(clean.contains("愛奇藝"))
         assertFalse(clean.contains("|"))
-        assertEquals("%(title).160B [%(id)s].%(ext)s", downloadTitleTemplate())
+        assertEquals("nazzel-%(id).40s-%(format_id).20s.%(ext)s", downloadTitleTemplate())
+        val finalName = readableFinalName("[Engsub + Vietsub] Jung Yong Hwa - Because I miss you @OST Heartstrings {JYHeffectvn}", "nazzel-xqNHwN9LWAc-f396.mp4", "mp4")
+        assertTrue(finalName.contains("Jung Yong Hwa"))
+        assertTrue(finalName.endsWith("[xqNHwN9LWAc].mp4"))
+        assertTrue(finalName.toByteArray(Charsets.UTF_8).size <= 145)
     }
 
     @Test
