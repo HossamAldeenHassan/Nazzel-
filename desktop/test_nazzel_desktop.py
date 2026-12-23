@@ -1,6 +1,8 @@
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import nazzel_desktop as app
 
@@ -342,7 +344,7 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(app.NazzelError):
             app.parse_target_mb("abc")
         source_text = Path(app.__file__).read_text(encoding="utf-8")
-        self.assertEqual(app.APP_VERSION, "0.1.8")
+        self.assertEqual(app.APP_VERSION, "0.1.9")
         self.assertIn('variable.trace_add("write"', source_text)
         self.assertIn('self.target_var.trace_add("write"', source_text)
         self.assertIn("حلقة واحدة في نفس الوقت: أخف على الجهاز", source_text)
@@ -400,6 +402,154 @@ class ValidationTests(unittest.TestCase):
             self.assertIn("الملف: Sunshine.Through.the.Rain.S01E01.mp4", report)
             self.assertIn("الإعدادات: الجودة متوازن، الدقة حتى 480p، السرعة أصغر حجم، المشفر libx264", report)
             self.assertIn("الوقت: 12.3 دقيقة (736.7 ثانية)", report)
+
+
+def fake_runner(outputs):
+    """runner stand-in: outputs maps binary file name -> stdout text,
+    an exception instance, or (returncode, stdout)."""
+    def run(argv, **kwargs):
+        assert argv[1:] == ["--version"]
+        assert kwargs.get("timeout") == app.JS_RUNTIME_PROBE_TIMEOUT
+        result = outputs[Path(argv[0]).name]
+        if isinstance(result, BaseException):
+            raise result
+        if isinstance(result, tuple):
+            return subprocess.CompletedProcess(argv, result[0], stdout=result[1], stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout=result, stderr="")
+    return run
+
+
+class JsRuntimeTests(unittest.TestCase):
+    def test_parse_runtime_versions(self):
+        self.assertEqual(
+            app.parse_js_runtime_version("deno", "deno 2.3.1 (stable, release, x86_64-pc-windows-msvc)\nv8 13.5"),
+            (2, 3, 1))
+        self.assertEqual(app.parse_js_runtime_version("node", "v22.11.0\n"), (22, 11, 0))
+        self.assertEqual(
+            app.parse_js_runtime_version("qjs", "QuickJS version 2024-01-13"), (2024, 1, 13))
+        self.assertIsNone(app.parse_js_runtime_version("deno", "no version here"))
+        self.assertIsNone(app.parse_js_runtime_version("node", ""))
+
+    def test_minimum_versions_are_enforced(self):
+        self.assertTrue(app.js_runtime_version_ok("deno", (2, 3, 0)))
+        self.assertFalse(app.js_runtime_version_ok("deno", (2, 2, 9)))
+        self.assertTrue(app.js_runtime_version_ok("node", (22, 0, 0)))
+        self.assertFalse(app.js_runtime_version_ok("node", (21, 9, 9)))
+        self.assertTrue(app.js_runtime_version_ok("qjs", (2023, 12, 9)))
+        self.assertFalse(app.js_runtime_version_ok("qjs", (2023, 2, 14)))
+        self.assertTrue(app.js_runtime_version_ok("qjs", (0, 10, 0), "QuickJS-NG version 0.10.0"))
+        self.assertFalse(app.js_runtime_version_ok("deno", None))
+
+    def test_probe_skips_old_broken_and_hanging_tools(self):
+        old = fake_runner({"deno.exe": "deno 2.0.0 (stable)"})
+        self.assertIsNone(app.probe_js_runtime("deno", Path("tools/deno.exe"), runner=old))
+        broken = fake_runner({"node.exe": (1, "")})
+        self.assertIsNone(app.probe_js_runtime("node", Path("node.exe"), runner=broken))
+        hanging = fake_runner({"deno.exe": subprocess.TimeoutExpired("deno", 3)})
+        self.assertIsNone(app.probe_js_runtime("deno", Path("deno.exe"), runner=hanging))
+        missing = fake_runner({"deno.exe": FileNotFoundError("deno")})
+        self.assertIsNone(app.probe_js_runtime("deno", Path("deno.exe"), runner=missing))
+        good = fake_runner({"deno.exe": "deno 2.4.0 (stable)"})
+        runtime = app.probe_js_runtime("deno", Path("tools/deno.exe"), runner=good)
+        self.assertEqual(runtime.name, "deno")
+        self.assertEqual(runtime.version_text, "2.4.0")
+        self.assertEqual(runtime.yt_dlp_arg(), f"deno:{Path('tools/deno.exe')}")
+
+    def test_discovery_order_deno_then_node_then_qjs(self):
+        candidates = {
+            "deno": [Path("tools/deno.exe")],
+            "node": [Path("C:/nodejs/node.exe")],
+            "qjs": [Path("tools/qjs.exe")],
+        }
+        all_good = fake_runner({
+            "deno.exe": "deno 2.3.0", "node.exe": "v22.0.0",
+            "qjs.exe": "QuickJS version 2024-01-13"})
+        self.assertEqual(app.discover_js_runtime(candidates, runner=all_good).name, "deno")
+        old_deno = fake_runner({
+            "deno.exe": "deno 1.46.0", "node.exe": "v22.0.0",
+            "qjs.exe": "QuickJS version 2024-01-13"})
+        self.assertEqual(app.discover_js_runtime(candidates, runner=old_deno).name, "node")
+        only_qjs = fake_runner({
+            "deno.exe": "deno 1.46.0", "node.exe": "v20.0.0",
+            "qjs.exe": "QuickJS version 2024-01-13"})
+        runtime = app.discover_js_runtime(candidates, runner=only_qjs)
+        self.assertEqual(runtime.name, "qjs")
+        # yt-dlp knows the runtime as "quickjs", not by its binary name.
+        self.assertTrue(runtime.yt_dlp_arg().startswith("quickjs:"))
+        none_good = fake_runner({
+            "deno.exe": "deno 1.46.0", "node.exe": "v20.0.0",
+            "qjs.exe": "QuickJS version 2020-01-01"})
+        self.assertIsNone(app.discover_js_runtime(candidates, runner=none_good))
+        self.assertIsNone(app.discover_js_runtime({}, runner=all_good))
+
+    def test_tools_candidate_wins_and_old_tools_falls_through_to_path(self):
+        candidates = {"deno": [Path("tools/deno.exe"), Path("C:/deno/deno.exe")]}
+        seen = []
+
+        def runner(argv, **kwargs):
+            seen.append(argv[0])
+            version = "deno 2.5.0" if argv[0].startswith("tools") else "deno 2.6.0"
+            return subprocess.CompletedProcess(argv, 0, stdout=version, stderr="")
+
+        runtime = app.discover_js_runtime(candidates, runner=runner)
+        self.assertEqual(runtime.path, Path("tools/deno.exe"))
+        self.assertEqual(len(seen), 1)  # PATH copy never probed once tools/ works
+
+        def old_tools_runner(argv, **kwargs):
+            version = "deno 2.0.0" if argv[0].startswith("tools") else "deno 2.6.0"
+            return subprocess.CompletedProcess(argv, 0, stdout=version, stderr="")
+
+        runtime = app.discover_js_runtime(candidates, runner=old_tools_runner)
+        self.assertEqual(runtime.path, Path("C:/deno/deno.exe"))
+
+    def test_download_command_carries_js_runtime_before_url(self):
+        runtime = app.JsRuntime("node", Path("C:/nodejs/node.exe"), (22, 11, 0))
+        with tempfile.TemporaryDirectory() as tmp:
+            command = app.build_download_command(
+                app.DownloadRequest("https://example.com/v", Path(tmp), "حتى 720p"),
+                Path("yt-dlp.exe"), Path("ffmpeg.exe"), js_runtime=runtime)
+            self.assertEqual(
+                command[command.index("--js-runtimes") + 1], f"node:{Path('C:/nodejs/node.exe')}")
+            self.assertLess(command.index("--js-runtimes"), command.index("--"))
+            self.assertEqual(command[-2:], ["--", "https://example.com/v"])
+            plain = app.build_download_command(
+                app.DownloadRequest("https://example.com/v", Path(tmp), "حتى 720p"),
+                Path("yt-dlp.exe"), Path("ffmpeg.exe"))
+            self.assertNotIn("--js-runtimes", plain)
+        self.assertEqual(app.js_runtime_args(None), [])
+
+    def test_size_check_command_carries_js_runtime(self):
+        runtime = app.JsRuntime("deno", Path("tools/deno.exe"), (2, 3, 1))
+        command = app.build_size_check_command(
+            Path("yt-dlp.exe"), "https://example.com/v", "حتى 480p",
+            playlist=True, playlist_items="1-10", js_runtime=runtime)
+        self.assertIn("--skip-download", command)
+        self.assertEqual(
+            command[command.index("--js-runtimes") + 1], f"deno:{Path('tools/deno.exe')}")
+        self.assertEqual(command[command.index("--playlist-items") + 1], "1-10")
+        self.assertEqual(command[-2:], ["--", "https://example.com/v"])
+        plain = app.build_size_check_command(
+            Path("yt-dlp.exe"), "https://example.com/v", "حتى 480p")
+        self.assertNotIn("--js-runtimes", plain)
+        with self.assertRaises(app.NazzelError):
+            app.build_size_check_command(Path("yt-dlp.exe"), "https://example.com/v", "جودة وهمية")
+        with self.assertRaises(app.NazzelError):
+            app.build_size_check_command(
+                Path("yt-dlp.exe"), "https://example.com/v", "حتى 480p",
+                playlist=True, playlist_items="1; rm")
+
+    def test_find_js_runtime_caches_probe_result(self):
+        runtime = app.JsRuntime("deno", Path("tools/deno.exe"), (2, 3, 1))
+        with mock.patch.object(app, "discover_js_runtime", return_value=runtime) as discover:
+            app._js_runtime_cache = app._JS_RUNTIME_UNSET
+            try:
+                self.assertIs(app.find_js_runtime(), runtime)
+                self.assertIs(app.find_js_runtime(), runtime)
+                self.assertEqual(discover.call_count, 1)
+                self.assertIs(app.find_js_runtime(refresh=True), runtime)
+                self.assertEqual(discover.call_count, 2)
+            finally:
+                app._js_runtime_cache = app._JS_RUNTIME_UNSET
 
 
 if __name__ == "__main__":

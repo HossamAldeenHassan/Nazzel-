@@ -3,6 +3,8 @@
 
 Windows-first, no account and no server. External tools (yt-dlp and FFmpeg)
 are discovered beside the executable in ``tools/`` first, then on PATH.
+A JavaScript runtime for yt-dlp (deno, then node, then qjs) is discovered
+the same way and passed with ``--js-runtimes``; it is never bundled.
 All user input reaches those tools as separate argv items; no shell is used.
 """
 
@@ -26,7 +28,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 APP_NAME = "نزّل Desktop"
-APP_VERSION = "0.1.8"
+APP_VERSION = "0.1.9"
 WINDOWS_BELOW_NORMAL = 0x00004000
 
 
@@ -121,6 +123,129 @@ def find_tool(name: str) -> Path | None:
             return candidate
     found = shutil.which(name)
     return Path(found) if found else None
+
+
+# --- JavaScript runtime discovery (yt-dlp EJS) ---
+# yt-dlp needs an external JS runtime for full YouTube support; without one
+# some formats silently disappear. Deno is yt-dlp's default, Node and
+# QuickJS must be enabled explicitly. We never bundle a runtime (package
+# size and download data); we discover one in tools/ beside the app first,
+# then on PATH, verify its version, and pass it with --js-runtimes.
+JS_RUNTIME_ORDER = ("deno", "node", "qjs")
+# Binary name -> runtime name yt-dlp expects after --js-runtimes.
+JS_RUNTIME_YTDLP_NAMES = {"deno": "deno", "node": "node", "qjs": "quickjs"}
+JS_RUNTIME_MIN_VERSIONS = {"deno": (2, 3, 0), "node": (22, 0, 0), "qjs": (2023, 12, 9)}
+JS_RUNTIME_PROBE_TIMEOUT = 3.0
+
+
+@dataclass(frozen=True)
+class JsRuntime:
+    name: str  # binary name: deno / node / qjs
+    path: Path
+    version: tuple[int, ...]
+
+    @property
+    def version_text(self) -> str:
+        return ".".join(str(part) for part in self.version)
+
+    def yt_dlp_arg(self) -> str:
+        return f"{JS_RUNTIME_YTDLP_NAMES[self.name]}:{self.path}"
+
+
+def parse_js_runtime_version(name: str, output: str) -> tuple[int, ...] | None:
+    """Extract a version tuple from ``<runtime> --version`` output.
+
+    deno prints ``deno 2.3.1 (stable, ...)``, node prints ``v22.11.0`` and
+    QuickJS prints a date version such as ``QuickJS version 2024-01-13``.
+    """
+    text = output or ""
+    if name == "qjs":
+        dated = re.search(r"(\d{4})-(\d{1,2})-(\d{1,2})", text)
+        if dated:
+            return tuple(int(part) for part in dated.groups())
+    dotted = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if dotted:
+        return tuple(int(part) for part in dotted.groups() if part is not None)
+    return None
+
+
+def js_runtime_version_ok(name: str, version: tuple[int, ...] | None, output: str = "") -> bool:
+    if version is None:
+        return False
+    if name == "qjs" and "quickjs-ng" in (output or "").lower():
+        return True  # yt-dlp accepts every QuickJS-NG version
+    minimum = JS_RUNTIME_MIN_VERSIONS[name]
+    padded = version + (0,) * max(0, len(minimum) - len(version))
+    return padded >= minimum
+
+
+def probe_js_runtime(name: str, path: Path, runner=None) -> JsRuntime | None:
+    """Run ``--version`` with a short timeout; skip missing/old/broken tools."""
+    run = runner or subprocess.run
+    try:
+        result = run(
+            [str(path), "--version"],
+            capture_output=True, text=True, timeout=JS_RUNTIME_PROBE_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    output = f"{result.stdout or ''}\n{result.stderr or ''}"
+    version = parse_js_runtime_version(name, output)
+    if not js_runtime_version_ok(name, version, output):
+        return None
+    return JsRuntime(name=name, path=Path(path), version=version)
+
+
+def js_runtime_candidates(name: str) -> list[Path]:
+    """tools/ beside the app first, then the app folder, then PATH."""
+    exe = f"{name}.exe" if os.name == "nt" else name
+    candidates = [app_base_dir() / "tools" / exe, app_base_dir() / exe]
+    found = shutil.which(name)
+    if found:
+        candidates.append(Path(found))
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        key = str(candidate).lower() if os.name == "nt" else str(candidate)
+        if key not in seen and candidate.is_file():
+            seen.add(key)
+            unique.append(candidate)
+    return unique
+
+
+def discover_js_runtime(
+    candidate_map: dict[str, list[Path]] | None = None, runner=None
+) -> JsRuntime | None:
+    """First supported runtime in deno -> node -> qjs order, else None."""
+    for name in JS_RUNTIME_ORDER:
+        candidates = (
+            candidate_map.get(name, []) if candidate_map is not None
+            else js_runtime_candidates(name)
+        )
+        for path in candidates:
+            runtime = probe_js_runtime(name, Path(path), runner=runner)
+            if runtime is not None:
+                return runtime
+    return None
+
+
+_JS_RUNTIME_UNSET = object()
+_js_runtime_cache = _JS_RUNTIME_UNSET
+
+
+def find_js_runtime(refresh: bool = False) -> JsRuntime | None:
+    """Cached discovery: probing runs --version, so do it once per launch."""
+    global _js_runtime_cache
+    if refresh or _js_runtime_cache is _JS_RUNTIME_UNSET:
+        _js_runtime_cache = discover_js_runtime()
+    return _js_runtime_cache
+
+
+def js_runtime_args(runtime: JsRuntime | None) -> list[str]:
+    return ["--js-runtimes", runtime.yt_dlp_arg()] if runtime is not None else []
 
 
 def validate_url(raw: str) -> str:
@@ -231,7 +356,10 @@ def output_title_byte_budget(output_dir: Path, playlist: bool = False) -> int:
     return max(60, min(160, available))
 
 
-def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | None) -> list[str]:
+def build_download_command(
+    req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | None,
+    js_runtime: JsRuntime | None = None,
+) -> list[str]:
     url = validate_url(req.url)
     if req.quality not in QUALITY_FORMATS:
         raise NazzelError("اختيار الجودة غير معروف.")
@@ -269,6 +397,7 @@ def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | No
         command += ["--write-thumbnail", "--convert-thumbnails", "jpg"]
     if ffmpeg is not None:
         command += ["--ffmpeg-location", str(ffmpeg.parent)]
+    command += js_runtime_args(js_runtime)
     if req.quality == "صوت MP3 فقط":
         if ffmpeg is None:
             raise NazzelError("تحويل الصوت إلى MP3 يحتاج FFmpeg. شغّل install-tools.ps1 أولًا.")
@@ -276,6 +405,30 @@ def build_download_command(req: DownloadRequest, yt_dlp: Path, ffmpeg: Path | No
     else:
         command += ["--merge-output-format", "mp4/mkv"]
     command += ["--", url]
+    return command
+
+
+def build_size_check_command(
+    yt_dlp: Path, url: str, quality: str, playlist: bool = False,
+    playlist_items: str = "", js_runtime: JsRuntime | None = None,
+) -> list[str]:
+    """yt-dlp metadata-only command for the pre-download size estimate.
+
+    Carries the same --js-runtimes as the real download, otherwise the
+    estimate could miss formats the download would actually see."""
+    if quality not in QUALITY_FORMATS:
+        raise NazzelError("اختيار الجودة غير معروف.")
+    if playlist_items and not re.fullmatch(r"[0-9,\-:\s]+", playlist_items):
+        raise NazzelError("نطاق قائمة التشغيل لازم يكون أرقامًا مثل 1-10 أو 1,3,5-8.")
+    command = [
+        str(yt_dlp), "--ignore-config", "--skip-download", "--dump-single-json",
+        "--no-warnings", "--yes-playlist" if playlist else "--no-playlist",
+        "--format", QUALITY_FORMATS[quality],
+    ]
+    command += js_runtime_args(js_runtime)
+    if playlist and playlist_items.strip():
+        command += ["--playlist-items", playlist_items.strip()]
+    command += ["--", validate_url(url)]
     return command
 
 
@@ -1659,13 +1812,11 @@ class NazzelApp:
         self.estimate_label.configure(text=rtl_text("جاري فحص الأحجام… الفحص نفسه يستهلك نت بسيط."))
         quality = self.quality_var.get(); playlist = self.playlist_var.get(); prange = self.playlist_range_var.get().strip()
         def work():
+            runtime = find_js_runtime()
             total = 0; unknown = 0
             for item in items:
-                cmd = [str(yt), "--ignore-config", "--skip-download", "--dump-single-json", "--no-warnings",
-                       "--yes-playlist" if playlist else "--no-playlist", "--format", QUALITY_FORMATS[quality]]
-                if playlist and prange: cmd += ["--playlist-items", prange]
-                cmd += ["--", item.url]
                 try:
+                    cmd = build_size_check_command(yt, item.url, quality, playlist, prange, runtime)
                     out = subprocess.run(cmd, capture_output=True, text=True, timeout=90,
                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     size = estimate_info_size(json.loads(out.stdout)) if out.returncode == 0 else None
@@ -1684,7 +1835,15 @@ class NazzelApp:
     def refresh_tools_label(self) -> None:
         yt = "جاهز ✓" if find_tool("yt-dlp") else "ناقص ✗"
         ff = "جاهز ✓" if find_tool("ffmpeg") else "ناقص ✗"
-        self.tools_label.configure(text=rtl_text(f"yt-dlp {yt}\nFFmpeg {ff}"))
+        runtime = find_js_runtime()
+        if runtime is not None:
+            js = f"JS runtime جاهز ✓ ({runtime.name} {runtime.version_text})"
+        else:
+            js = ("JS runtime ناقص ✗\n"
+                  "بعض صيغ يوتيوب قد لا تظهر.\n"
+                  "ثبّت Deno أو Node 22+، أو ضع\n"
+                  "deno.exe في مجلد tools.")
+        self.tools_label.configure(text=rtl_text(f"yt-dlp {yt}\nFFmpeg {ff}\n{js}"))
 
     def paste_url(self) -> None:
         try:
@@ -2034,7 +2193,10 @@ class NazzelApp:
                     episode_series=self.series_var.get().strip(),
                     episode_number=start_no + self.download_index,
                 )
-                command = build_download_command(request, self.download_yt_dlp, find_tool("ffmpeg"))
+                command = build_download_command(
+                    request, self.download_yt_dlp, find_tool("ffmpeg"),
+                    js_runtime=find_js_runtime(),
+                )
             except Exception as exc:
                 item.status = "failed"
                 item.message = str(exc)
@@ -2671,7 +2833,10 @@ class NazzelApp:
                         skip_duplicates=self.skip_dup_var.get(), episode_series=self.series_var.get().strip(),
                         episode_number=start_no + self.download_index,
                     )
-                    retry_cmd = build_download_command(retry_req, self.download_yt_dlp, find_tool("ffmpeg"))
+                    retry_cmd = build_download_command(
+                        retry_req, self.download_yt_dlp, find_tool("ffmpeg"),
+                        js_runtime=find_js_runtime(),
+                    )
                     self.download_lines = []
                     self.run_command(retry_cmd, "download", f"إعادة تنزيل رابط {self.download_index + 1} من غير ترجمة")
                     return
